@@ -95,7 +95,9 @@ void* CUDAPinnedAllocator::Alloc(size_t size) {
 }
 
 void CUDAPinnedAllocator::Free(void* p) {
-  CUDA_CALL_THROW(cudaFreeHost(p));
+  // bfx: not the throwing form, for the reason CUDAAllocator::Free gives above - freeing is allowed to fail during
+  // shutdown, and this is reached from destructors, where throwing is std::terminate
+  ORT_IGNORE_RETURN_VALUE(CUDA_CALL(cudaFreeHost(p)));
 }
 
 }  // namespace onnxruntime

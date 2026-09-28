@@ -37,8 +37,11 @@ struct CudaNotification : public synchronize::Notification {
   }
 
   ~CudaNotification() {
+    // bfx: not the throwing form. A destructor that throws is std::terminate, and every CUDA call fails once a
+    // context has been ruined by an asynchronous fault - which is exactly when this runs, since the notification of
+    // a failed run is destroyed with its stream. Same reasoning as CUDAAllocator::Free and ~CudaStream below.
     if (event_)
-      CUDA_CALL_THROW(cudaEventDestroy(event_));
+      ORT_IGNORE_RETURN_VALUE(CUDA_CALL(cudaEventDestroy(event_)));
   }
 
   void Activate() override {

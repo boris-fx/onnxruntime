@@ -194,8 +194,11 @@ struct CudnnConvState {
   IAllocatorUniquePtr<void> memory_for_cudnn_conv_results;
 
   ~CudnnConvState() {
+    // bfx: not the throwing form. This is destroyed with the session, so it runs after whatever went wrong, and on a
+    // context ruined by an asynchronous fault cudaFree fails like everything else - throwing here took the whole
+    // process down with 0xC0000409 (a throw from a destructor is std::terminate).
     if (b_zero) {
-      CUDA_CALL_THROW(cudaFree(b_zero));
+      ORT_IGNORE_RETURN_VALUE(CUDA_CALL(cudaFree(b_zero)));
       b_zero = nullptr;
     }
   }
