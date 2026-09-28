@@ -232,8 +232,18 @@ function Write-DepsManifest {
 # A machine with Include\10.0.26100.0 but no bin\10.0.26100.0\x64\dxil.dll (our jenkins agent) dies deep
 # in the dawn build with a bare "Error copying file". So pin the version to the newest SDK that actually
 # has the DLL: where the newest SDK is complete this resolves to exactly what dawn would have picked, so
-# it is a no-op there. note the arm64 build uses the VS generator, where this variable also selects the
-# SDK used to compile - hence picking the newest working one rather than hardcoding an old version.
+# it is a no-op there.
+#
+# how the pin gets passed depends on the generator, and getting it wrong fails silently:
+#   - Ninja (x86_64): CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION is an inert cache variable that nobody but
+#     dawn reads, so setting it directly is what dawn picks up.
+#   - VS generator (arm64): CMake owns that variable. It selects an SDK itself (newest installed) and sets
+#     the variable as a normal variable in every directory scope, shadowing whatever we put in the cache -
+#     so -D is accepted and then ignored. That is how the arm64 leg kept resolving a path under the newest
+#     SDK and failing the copy while x86_64 was fine. CMAKE_SYSTEM_VERSION is the documented input for VS
+#     SDK selection, and CMake reports the result back through the variable dawn reads. It also selects
+#     the SDK the arm64 build compiles against - hence picking the newest working version rather than
+#     hardcoding an old one.
 $DXIL_SDK_VERSION = ''
 if ($USE_WEBGPU) {
     $SDK_BIN = 'C:\Program Files (x86)\Windows Kits\10\bin'
@@ -333,7 +343,8 @@ if ($BUILD_ARM64) {
     # the x86_64 build fails when running MSVC generator, due to 'visual studio integration' not being present on the CUDA SDK artifact (cuda_sdk/extras/visual_studio_integration/MSBuildExtensions)
     $ARM64_ARGS_LIST = @('--cmake_generator', '"Visual Studio 17 2022"', '--arm64')
     $ARM64_CMAKE_EXTRA_DEFINES_LIST = @('onnxruntime_BUILD_UNIT_TESTS=OFF')
-    if ($USE_WEBGPU) { $ARM64_CMAKE_EXTRA_DEFINES_LIST += @('onnxruntime_BUILD_DAWN_SHARED_LIBRARY=ON', "CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION=${DXIL_SDK_VERSION}") }
+    # CMAKE_SYSTEM_VERSION, not CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION - see the pinning block above
+    if ($USE_WEBGPU) { $ARM64_CMAKE_EXTRA_DEFINES_LIST += @('onnxruntime_BUILD_DAWN_SHARED_LIBRARY=ON', "CMAKE_SYSTEM_VERSION=${DXIL_SDK_VERSION}") }
 
     if ($USE_WEBGPU) {
         # Dawn/DXC (needed for --use_webgpu) builds its own copy of LLVM's tablegen tool. When cross-compiling
