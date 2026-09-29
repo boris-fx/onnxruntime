@@ -239,11 +239,12 @@ function Write-DepsManifest {
 #     dawn reads, so setting it directly is what dawn picks up.
 #   - VS generator (arm64): CMake owns that variable. It selects an SDK itself (newest installed) and sets
 #     the variable as a normal variable in every directory scope, shadowing whatever we put in the cache -
-#     so -D is accepted and then ignored. That is how the arm64 leg kept resolving a path under the newest
-#     SDK and failing the copy while x86_64 was fine. CMAKE_SYSTEM_VERSION is the documented input for VS
-#     SDK selection, and CMake reports the result back through the variable dawn reads. It also selects
-#     the SDK the arm64 build compiles against - hence picking the newest working version rather than
-#     hardcoding an old one.
+#     so -D is accepted and then ignored. CMAKE_SYSTEM_VERSION does not work either: under CMP0149 (NEW,
+#     since ORT requires cmake 3.28) it only sets the *target* version, and the SDK is taken from the
+#     WindowsSDKVersion env var that vcvars sets (its default: newest installed), else the newest SDK.
+#     So the pin is passed to vcvars as its winsdk argument, which sets that env var; CMake then selects
+#     it and reports it back through the variable dawn reads. It also selects the SDK the arm64 build
+#     compiles against - hence picking the newest working version rather than hardcoding an old one.
 $DXIL_SDK_VERSION = ''
 if ($USE_WEBGPU) {
     $SDK_BIN = 'C:\Program Files (x86)\Windows Kits\10\bin'
@@ -292,7 +293,7 @@ if ($BUILD_X86_64) {
     # build
     '-- running build (x86_64) --';
     "-- command: `"${X86_64_BUILD_CMD}`""
-    cmd /c "`"${VCVARS_X86_64}`" & ${X86_64_BUILD_CMD}"
+    cmd /c "`"${VCVARS_X86_64}`" ${DXIL_SDK_VERSION} & ${X86_64_BUILD_CMD}"
     CheckExitCode 'x86_64 build'
 
     # package
@@ -343,8 +344,8 @@ if ($BUILD_ARM64) {
     # the x86_64 build fails when running MSVC generator, due to 'visual studio integration' not being present on the CUDA SDK artifact (cuda_sdk/extras/visual_studio_integration/MSBuildExtensions)
     $ARM64_ARGS_LIST = @('--cmake_generator', '"Visual Studio 17 2022"', '--arm64')
     $ARM64_CMAKE_EXTRA_DEFINES_LIST = @('onnxruntime_BUILD_UNIT_TESTS=OFF')
-    # CMAKE_SYSTEM_VERSION, not CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION - see the pinning block above
-    if ($USE_WEBGPU) { $ARM64_CMAKE_EXTRA_DEFINES_LIST += @('onnxruntime_BUILD_DAWN_SHARED_LIBRARY=ON', "CMAKE_SYSTEM_VERSION=${DXIL_SDK_VERSION}") }
+    # SDK is pinned via the vcvars call below - see the pinning block above
+    if ($USE_WEBGPU) { $ARM64_CMAKE_EXTRA_DEFINES_LIST += 'onnxruntime_BUILD_DAWN_SHARED_LIBRARY=ON' }
 
     if ($USE_WEBGPU) {
         # Dawn/DXC (needed for --use_webgpu) builds its own copy of LLVM's tablegen tool. When cross-compiling
@@ -373,7 +374,7 @@ if ($BUILD_ARM64) {
     # build
     '-- running build (arm64) --';
     "-- command: `"${ARM64_BUILD_CMD}`""
-    cmd /c "`"${VCVARS_ARM64}`" & ${ARM64_BUILD_CMD}"
+    cmd /c "`"${VCVARS_ARM64}`" ${DXIL_SDK_VERSION} & ${ARM64_BUILD_CMD}"
     CheckExitCode 'arm64 build'
 
     # package
