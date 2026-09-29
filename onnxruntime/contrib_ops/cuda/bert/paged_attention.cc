@@ -320,6 +320,7 @@ Status PagedAttention<T, TCACHE>::ComputeInternal(OpKernelContext* context) cons
                                                                   parameters.num_heads,
                                                                   parameters.kv_num_heads);
 #else
+  ORT_UNUSED_PARAMETER(flash_block_size_ok);
   const bool flash_eligible = false;
 #endif
 
