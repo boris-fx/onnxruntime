@@ -42,7 +42,7 @@ param(
     # always used - nvcc on the flash attention kernels OOMs the machine otherwise. a build with no
     # CUDA in it has no such problem, so pass -Parallel 0 for those; it is far faster.
     [ValidateRange(0, 1024)]
-    [int]$Parallel = 0,
+    [int]$Parallel = 1,
 
     # keep the existing build/ tree: incremental rebuild, and no re-download of the CUDA SDKs
     [switch]$NoClean
@@ -283,7 +283,7 @@ if ($BUILD_X86_64) {
     if ($USE_WEBGPU) { $X86_64_CMAKE_EXTRA_DEFINES_LIST += @('onnxruntime_BUILD_DAWN_SHARED_LIBRARY=ON', "CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION=${DXIL_SDK_VERSION}") }
     $X86_64_ARGS_LIST = @('--cmake_generator', 'Ninja')
     if ($X86_64_USE_CUDA) {
-        $X86_64_CMAKE_EXTRA_DEFINES_LIST += @("CMAKE_CUDA_FLAGS=${CMAKE_CUDA_FLAGS}", "CMAKE_CUDA_ARCHITECTURES=${CMAKE_CUDA_ARCHITECTURES}", 'onnxruntime_USE_FLASH_ATTENTION:BOOL=OFF')
+        $X86_64_CMAKE_EXTRA_DEFINES_LIST += @("CMAKE_CUDA_FLAGS=${CMAKE_CUDA_FLAGS}", "CMAKE_CUDA_ARCHITECTURES=${CMAKE_CUDA_ARCHITECTURES}", 'onnxruntime_USE_FLASH_ATTENTION:BOOL=ON')
         $X86_64_ARGS_LIST += @('--use_cuda', '--cuda_home', $CUDA_HOME, '--cudnn_home', $CUDNN_HOME, '--nvcc_threads', '1', '--flash_nvcc_threads', '1')
     }
     $X86_64_ARGS_LIST += @('--cmake_extra_defines') + $X86_64_CMAKE_EXTRA_DEFINES_LIST
