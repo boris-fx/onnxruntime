@@ -307,7 +307,7 @@ target_compile_options(onnxruntime_providers_cuda_plugin PRIVATE
 if(NOT DEFINED onnxruntime_FLASH_NVCC_THREADS)
   set(onnxruntime_FLASH_NVCC_THREADS "1")
 endif()
-if(_cuda_plugin_flash_attention_srcs)
+if(_cuda_plugin_flash_attention_srcs AND onnxruntime_USE_FLASH_ATTENTION)  # bfx: see onnxruntime_providers_cuda.cmake
   onnxruntime_filter_cuda_archs(_plugin_flash_cuda_architectures MIN_SM 80)
   if(_plugin_flash_cuda_architectures)
     onnxruntime_add_cuda_plugin_object_library(

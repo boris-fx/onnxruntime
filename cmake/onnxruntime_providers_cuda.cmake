@@ -551,7 +551,8 @@
     # kernel depends on flash attention infrastructure in contrib_ops/cuda/bert/.
     set(onnxruntime_FLASH_NVCC_THREADS "1" CACHE STRING
         "Number of NVCC threads for Flash Attention compilation (memory-intensive, keep low).")
-    if(onnxruntime_cuda_flash_attention_srcs)
+    # bfx: skip the kernels when flash is off - they are not gated in source; their only caller, flash_api.cc, is gated
+    if(onnxruntime_cuda_flash_attention_srcs AND onnxruntime_USE_FLASH_ATTENTION)
       onnxruntime_filter_cuda_archs(_ort_flash_cuda_architectures MIN_SM 80)
       if(_ort_flash_cuda_architectures)
         onnxruntime_add_cuda_object_library(
