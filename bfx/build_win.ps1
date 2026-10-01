@@ -225,49 +225,12 @@ function Write-DepsManifest {
     Pop-Location
 }
 
-# Dawn copies dxil.dll out of the Windows SDK - it is a signed binary microsoft does not ship in source
-# form, and D3D12 rejects unsigned DXIL outside developer mode, so it is needed at runtime. Dawn picks
-# the SDK version by globbing Include\10.* and taking the highest, then builds a path under
-# bin\<ver>\x64 (dawn's third_party/CopyWindowsSDKDLL.cmake) - two directory sets that need not agree.
-# A machine with Include\10.0.26100.0 but no bin\10.0.26100.0\x64\dxil.dll (our jenkins agent) dies deep
-# in the dawn build with a bare "Error copying file". So pin the version to the newest SDK that actually
-# has the DLL: where the newest SDK is complete this resolves to exactly what dawn would have picked, so
-# it is a no-op there.
-#
-# how the pin gets passed depends on the generator, and getting it wrong fails silently:
-#   - Ninja (x86_64): CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION is an inert cache variable that nobody but
-#     dawn reads, so setting it directly is what dawn picks up.
-#   - VS generator (arm64): CMake owns that variable. It selects an SDK itself (newest installed) and sets
-#     the variable as a normal variable in every directory scope, shadowing whatever we put in the cache -
-#     so -D is accepted and then ignored. CMAKE_SYSTEM_VERSION does not work either: under CMP0149 (NEW,
-#     since ORT requires cmake 3.28) it only sets the *target* version, and the SDK is taken from the
-#     WindowsSDKVersion env var that vcvars sets (its default: newest installed), else the newest SDK.
-#     So the pin is passed to vcvars as its winsdk argument, which sets that env var; CMake then selects
-#     it and reports it back through the variable dawn reads. It also selects the SDK the arm64 build
-#     compiles against - hence picking the newest working version rather than hardcoding an old one.
-$DXIL_SDK_VERSION = ''
-if ($USE_WEBGPU) {
-    $SDK_BIN = 'C:\Program Files (x86)\Windows Kits\10\bin'
-    # dawn's copy step always takes the x64 copy (that path is hardcoded), but an arm64 dist has to ship
-    # the arm64 one, so require every flavour we will actually consume to be present in the same version.
-    $DXIL_ARCHES = @('x64')
-    if ($BUILD_ARM64) { $DXIL_ARCHES += 'arm64' }
-    $DXIL_SDK = Get-ChildItem $SDK_BIN -Directory -ErrorAction SilentlyContinue |
-        Where-Object {
-            if ($_.Name -notlike '10.*') { return $false }
-            $SDK_DIR = $_.FullName
-            foreach ($A in $DXIL_ARCHES) {
-                if (-not (Test-Path (Join-Path $SDK_DIR "${A}\dxil.dll"))) { return $false }
-            }
-            return $true
-        } |
-        Sort-Object { [version]$_.Name } | Select-Object -Last 1
-    if (-not $DXIL_SDK) {
-        throw "no Windows SDK under ${SDK_BIN} provides dxil.dll for all of: $($DXIL_ARCHES -join ', '). a webgpu build needs it at runtime; install the Windows SDK component that ships it."
-    }
-    $DXIL_SDK_VERSION = $DXIL_SDK.Name
-    Write-Output "-- webgpu: pinning Windows SDK to ${DXIL_SDK_VERSION} (newest providing dxil.dll for: $($DXIL_ARCHES -join ', ')) --"
-}
+# NOTE on dxil.dll (webgpu): it is a signed binary microsoft does not ship in source form, and D3D12
+# rejects unsigned DXIL outside developer mode, so dawn copies a prebuilt one out of the Windows SDK.
+# Nothing here selects or pins an SDK for it - the build compiles against the newest installed SDK (dawn
+# needs a recent d3d12.h), and cmake/patches/dawn/dawn_windows_sdk_dll_lookup.patch makes dawn find the
+# DLL for the target arch wherever the SDK has it (bin\<ver>\<arch>, else Redist\D3D\<arch>, else another
+# installed version), failing at configure time if nowhere does.
 
 $X86_64_NAME = "x86_64"
 $X86_64_BUILD_DIR = "${COMMON_BUILD_DIR}\${X86_64_NAME}"
@@ -280,7 +243,7 @@ $ARM64_DIST_LIB_DIR="${DIST_LIB_DIR}\${ARM64_NAME}"
 # x86_64
 if ($BUILD_X86_64) {
     $X86_64_CMAKE_EXTRA_DEFINES_LIST = @('onnxruntime_BUILD_UNIT_TESTS=OFF')
-    if ($USE_WEBGPU) { $X86_64_CMAKE_EXTRA_DEFINES_LIST += @('onnxruntime_BUILD_DAWN_SHARED_LIBRARY=ON', "CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION=${DXIL_SDK_VERSION}") }
+    if ($USE_WEBGPU) { $X86_64_CMAKE_EXTRA_DEFINES_LIST += 'onnxruntime_BUILD_DAWN_SHARED_LIBRARY=ON' }
     $X86_64_ARGS_LIST = @('--cmake_generator', 'Ninja')
     if ($X86_64_USE_CUDA) {
         $X86_64_CMAKE_EXTRA_DEFINES_LIST += @("CMAKE_CUDA_FLAGS=${CMAKE_CUDA_FLAGS}", "CMAKE_CUDA_ARCHITECTURES=${CMAKE_CUDA_ARCHITECTURES}", 'onnxruntime_USE_FLASH_ATTENTION:BOOL=OFF')
@@ -293,7 +256,7 @@ if ($BUILD_X86_64) {
     # build
     '-- running build (x86_64) --';
     "-- command: `"${X86_64_BUILD_CMD}`""
-    cmd /c "`"${VCVARS_X86_64}`" ${DXIL_SDK_VERSION} & ${X86_64_BUILD_CMD}"
+    cmd /c "`"${VCVARS_X86_64}`" & ${X86_64_BUILD_CMD}"
     CheckExitCode 'x86_64 build'
 
     # package
@@ -344,7 +307,6 @@ if ($BUILD_ARM64) {
     # the x86_64 build fails when running MSVC generator, due to 'visual studio integration' not being present on the CUDA SDK artifact (cuda_sdk/extras/visual_studio_integration/MSBuildExtensions)
     $ARM64_ARGS_LIST = @('--cmake_generator', '"Visual Studio 17 2022"', '--arm64')
     $ARM64_CMAKE_EXTRA_DEFINES_LIST = @('onnxruntime_BUILD_UNIT_TESTS=OFF')
-    # SDK is pinned via the vcvars call below - see the pinning block above
     if ($USE_WEBGPU) { $ARM64_CMAKE_EXTRA_DEFINES_LIST += 'onnxruntime_BUILD_DAWN_SHARED_LIBRARY=ON' }
 
     if ($USE_WEBGPU) {
@@ -374,7 +336,7 @@ if ($BUILD_ARM64) {
     # build
     '-- running build (arm64) --';
     "-- command: `"${ARM64_BUILD_CMD}`""
-    cmd /c "`"${VCVARS_ARM64}`" ${DXIL_SDK_VERSION} & ${ARM64_BUILD_CMD}"
+    cmd /c "`"${VCVARS_ARM64}`" & ${ARM64_BUILD_CMD}"
     CheckExitCode 'arm64 build'
 
     # package
@@ -389,12 +351,9 @@ if ($BUILD_ARM64) {
         Copy-Pdb "${ARM64_BUILD_LIB_DIR}\${LIB}.pdb" $ARM64_DIST_LIB_DIR
     }
     if ($USE_WEBGPU) {
-        # see the x86_64 block above - Dawn's D3D12 backend needs DXC at runtime. dxcompiler.dll is built
-        # by dawn, so the arm64 build tree holds a real arm64 one. dxil.dll is not: it is a prebuilt SDK
-        # binary, and dawn's copy step hardcodes the x64 path (CopyWindowsSDKDLL.cmake) even when
-        # targeting arm64, so what it staged is an x64 DLL that cannot load into an arm64 process. take
-        # the arm64 flavour straight from the SDK instead - the version was pinned to one that has it.
-        Copy-Item "${SDK_BIN}\${DXIL_SDK_VERSION}\arm64\dxil.dll" $ARM64_DIST_LIB_DIR
+        # see the x86_64 block above - Dawn's D3D12 backend needs DXC at runtime. both are arm64 here:
+        # dxcompiler.dll is built by dawn, and the patched dawn copy step stages the arm64 dxil.dll.
+        Copy-Item "${ARM64_BUILD_LIB_DIR}\dxil.dll" $ARM64_DIST_LIB_DIR
         Copy-Item "${ARM64_BUILD_LIB_DIR}\dxcompiler.dll" $ARM64_DIST_LIB_DIR
 
         Copy-Item "${ARM64_BUILD_LIB_DIR}\webgpu_dawn.dll" $ARM64_DIST_LIB_DIR

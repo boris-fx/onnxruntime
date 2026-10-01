@@ -1,0 +1,61 @@
+diff --git a/third_party/CopyWindowsSDKDLL.cmake b/third_party/CopyWindowsSDKDLL.cmake
+--- a/third_party/CopyWindowsSDKDLL.cmake
++++ b/third_party/CopyWindowsSDKDLL.cmake
+@@ -79,8 +79,48 @@ function(AddCopyWindowsSDKDLLTarget target_name dll_name)
+     endif()
+ 
+     DetectWindowsSDK(WIN10_SDK_PATH WIN10_SDK_VERSION)
++    file(TO_CMAKE_PATH "${WIN10_SDK_PATH}" WIN10_SDK_PATH)
++    string(REGEX REPLACE "/+$" "" WIN10_SDK_PATH "${WIN10_SDK_PATH}")
+ 
+-    set(DLL_PATH "${WIN10_SDK_PATH}/bin/${WIN10_SDK_VERSION}/x64/${dll_name}")
++    # The DLL is loaded into the process being built, so it has to match the *target* architecture,
++    # not the host's.
++    string(TOUPPER "${CMAKE_CXX_COMPILER_ARCHITECTURE_ID}" target_arch_id)
++    if (target_arch_id MATCHES "^ARM64")
++        set(sdk_arch "arm64")
++    elseif (target_arch_id STREQUAL "X86")
++        set(sdk_arch "x86")
++    else()
++        set(sdk_arch "x64")
++    endif()
++
++    # Which SDK the headers come from and which directory happens to hold this prebuilt, redistributable
++    # DLL are unrelated: an SDK install can have Include/<version> without the DLL under bin/<version>.
++    # Look in every place the SDK ships it, in order of preference:
++    #   1. bin/<version>/<arch>  - the SDK being compiled against
++    #   2. Redist/D3D/<arch>     - the unversioned redistributable copy
++    #   3. bin/<other>/<arch>    - any other installed SDK, newest first
++    set(dll_candidates
++        "${WIN10_SDK_PATH}/bin/${WIN10_SDK_VERSION}/${sdk_arch}/${dll_name}"
++        "${WIN10_SDK_PATH}/Redist/D3D/${sdk_arch}/${dll_name}")
++    file(GLOB other_sdk_versions RELATIVE "${WIN10_SDK_PATH}/bin" "${WIN10_SDK_PATH}/bin/10.*")
++    list(SORT other_sdk_versions COMPARE NATURAL ORDER DESCENDING)
++    foreach(other_sdk_version IN LISTS other_sdk_versions)
++        list(APPEND dll_candidates "${WIN10_SDK_PATH}/bin/${other_sdk_version}/${sdk_arch}/${dll_name}")
++    endforeach()
++    list(REMOVE_DUPLICATES dll_candidates)
++
++    set(DLL_PATH "")
++    foreach(dll_candidate IN LISTS dll_candidates)
++        if (EXISTS "${dll_candidate}")
++            set(DLL_PATH "${dll_candidate}")
++            break()
++        endif()
++    endforeach()
++    if (NOT DLL_PATH)
++        list(JOIN dll_candidates "\n  " dll_candidates_text)
++        message(FATAL_ERROR "Could not find ${sdk_arch} ${dll_name} in the Windows SDK. Looked in:\n  ${dll_candidates_text}")
++    endif()
++    message(STATUS "Using ${dll_name} (${sdk_arch}) from: ${DLL_PATH}")
+ 
+     # Copy directly to main build directory
+     get_property(isMultiConfig GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+@@ -92,6 +132,6 @@ function(AddCopyWindowsSDKDLLTarget target_name dll_name)
+     set(DEST_PATH "${OUTPUT_DIR}/${dll_name}")
+ 
+     add_custom_target(${target_name}
+-        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${DLL_PATH} ${DEST_PATH}
++        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${DLL_PATH}" "${DEST_PATH}"
+         COMMENT "Copying ${DLL_PATH} to ${DEST_PATH}")
+ endfunction()

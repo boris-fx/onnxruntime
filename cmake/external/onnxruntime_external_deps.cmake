@@ -787,6 +787,18 @@ if (onnxruntime_USE_WEBGPU)
           #
           ${Patch_EXECUTABLE} --binary --ignore-whitespace -p1 < ${PROJECT_SOURCE_DIR}/patches/dawn/dawn_dxc_output_dir.patch &&
 
+          # The dawn_windows_sdk_dll_lookup.patch contains the following changes:
+          #
+          # - (bfx) Find dxil.dll for the target architecture, wherever the Windows SDK ships it
+          #   Dawn copies dxil.dll from exactly <sdk>/bin/<sdk version>/x64. That path is wrong when
+          #   targeting arm64 (it stages an x64 DLL), and it fails the build with a bare "Error copying
+          #   file" on a machine whose selected SDK has headers but no dxil.dll under bin/<sdk version>.
+          #   This patch picks the directory matching the target architecture and falls back to
+          #   <sdk>/Redist/D3D/<arch>, then to any other installed SDK version, failing at configure
+          #   time with the list of locations tried if none has it.
+          #
+          ${Patch_EXECUTABLE} --binary --ignore-whitespace -p1 < ${PROJECT_SOURCE_DIR}/patches/dawn/dawn_windows_sdk_dll_lookup.patch &&
+
           # The dawn_parallel_build_fix.patch contains the following changes:
           #
           # - (private) Fix parallel build race condition in emdawnwebgpu header copy
