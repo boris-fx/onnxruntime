@@ -22,35 +22,47 @@ public:
             ComPtr<ID3D12GraphicsCommandList> commandList,
             std::vector<int64_t> grid,
             std::vector<ComPtr<ID3D12Resource>> resources,
-            void* constants) {
+            void* constants,
+            // false for internal operators, whose resources are already in UAV state
+            bool transitionFromCommon = true) {
 
         const size_t num_resources = resources.size();
-        std::vector<D3D12_RESOURCE_BARRIER> barriers(num_resources);
 
         std::vector<ID3D12Resource*> uav_resources(num_resources, nullptr);
-
-        for (int i =0; i < resources.size(); i++) {
-            barriers[i] = CD3DX12_RESOURCE_BARRIER::Transition(
-                resources[i].Get(),
-                D3D12_RESOURCE_STATE_COMMON,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS
-            );
+        for (size_t i = 0; i < num_resources; i++) {
             uav_resources[i] = resources[i].Get();
         }
 
-        commandList->ResourceBarrier((uint32_t)num_resources, barriers.data());
+        // barriers once per distinct resource: several bindings may share one (e.g. self-attention's q/k/v)
+        std::vector<ID3D12Resource*> distinct;
+        for (auto* r : uav_resources) {
+            if (r && std::find(distinct.begin(), distinct.end(), r) == distinct.end()) { distinct.push_back(r); }
+        }
+        std::vector<D3D12_RESOURCE_BARRIER> barriers(distinct.size());
+
+        for (size_t i = 0; i < distinct.size(); i++) {
+            barriers[i] = CD3DX12_RESOURCE_BARRIER::Transition(
+                distinct[i],
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+            );
+        }
+
+        if (transitionFromCommon) {
+            commandList->ResourceBarrier((uint32_t)barriers.size(), barriers.data());
+        }
 
         // Set the root signature and pipeline state
         commandList->SetComputeRootSignature(m_rootSignature.Get());
         commandList->SetPipelineState(m_pipelineState.Get());
 
-        std::vector<D3D12_RESOURCE_BARRIER> uav_barriers(num_resources);
+        std::vector<D3D12_RESOURCE_BARRIER> uav_barriers(distinct.size());
 
         std::transform(
-            uav_resources.begin(), uav_resources.end(),
+            distinct.begin(), distinct.end(),
             uav_barriers.data(),
             [](auto& resource) { return CD3DX12_RESOURCE_BARRIER::UAV(resource); } );
-        commandList->ResourceBarrier((uint32_t)num_resources, uav_barriers.data());
+        commandList->ResourceBarrier((uint32_t)uav_barriers.size(), uav_barriers.data());
 
         for (uint32_t i = 0; i < num_resources; i++)
         {
@@ -77,16 +89,22 @@ public:
             grid.size() > 1 ? static_cast<unsigned int>(grid[1]) : 1,
             grid.size() > 2 ? static_cast<unsigned int>(grid[2]) : 1);
 
+        if (!transitionFromCommon) {
+            // the next operator reads what this one wrote
+            commandList->ResourceBarrier((uint32_t)uav_barriers.size(), uav_barriers.data());
+            return;
+        }
+
         // Execution done, transition resources to common state
-        for (int i =0; i < resources.size(); i++) {
+        for (size_t i = 0; i < distinct.size(); i++) {
             barriers[i] = CD3DX12_RESOURCE_BARRIER::Transition(
-                resources[i].Get(),
+                distinct[i],
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_COMMON
             );
         }
 
-        commandList->ResourceBarrier((uint32_t)num_resources, barriers.data());
+        commandList->ResourceBarrier((uint32_t)barriers.size(), barriers.data());
 
     }
 

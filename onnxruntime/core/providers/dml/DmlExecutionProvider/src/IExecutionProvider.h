@@ -78,5 +78,13 @@ namespace Dml
         STDMETHOD_(bool, IsMcdmDevice)() const noexcept = 0;
         STDMETHOD_(bool, CustomHeapsSupported)() const noexcept = 0;
         STDMETHOD_(bool, MetacommandsEnabled)() const noexcept = 0;
+
+        // BFX: lets an internal operator record its own compute dispatches (bfx/mha_flash.h) in stream
+        // order with the DML work. Resources stay in UAV state for internal operators.
+        STDMETHOD(GetCommandListForRecording)(_COM_Outptr_ ID3D12GraphicsCommandList** commandList) const noexcept = 0;
+
+        // BFX: submit everything recorded so far and block until the GPU has finished it, so an internal
+        // operator can time its own work (bfx/mha_tuned.h).
+        STDMETHOD_(void, BfxFlushAndWait)() const noexcept = 0;
     };
 } // namespace Dml

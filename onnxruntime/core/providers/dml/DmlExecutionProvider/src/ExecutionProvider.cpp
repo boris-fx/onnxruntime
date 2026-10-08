@@ -5,6 +5,7 @@
 
 #include "IExecutionProvider.h"
 #include "ExecutionProvider.h"
+#include "Operators/bfx/mha_flash_match.h"
 #include "PooledUploadHeap.h"
 #include "ReadbackHeap.h"
 #include "ExecutionContext.h"
@@ -894,6 +895,13 @@ namespace Dml
             }
         }
 
+        // BFX: a RelPosMultiHeadAttention the flash kernel cannot take is declined, so ORT inlines its
+        // model-local function (expanded bias + MultiHeadAttention) instead
+        if (bfx_ops::mha_flash::isRelPosNode(node) && !bfx_ops::mha_flash::nodeIsCandidate(node))
+        {
+            return false;
+        }
+
         // Check whether the node uses any data types which are unsupported by the device.
         if (!DoesNodeContainSupportedDataTypes(node, internalRegInfo.get(), supportedDeviceDataTypeMask, m_native16BitShaderOpsSupported))
         {
@@ -1188,6 +1196,27 @@ namespace Dml
     bool __stdcall ExecutionProviderImpl::MetacommandsEnabled() const noexcept
     {
         return m_areMetacommandsEnabled;
+    }
+
+    HRESULT __stdcall ExecutionProviderImpl::GetCommandListForRecording(ID3D12GraphicsCommandList** commandList) const noexcept
+    {
+        ORT_TRY
+        {
+            assert(!m_closed);
+            m_context->GetCommandListForRecordingAndInvalidateState(commandList);
+            return S_OK;
+        }
+        ORT_CATCH_RETURN
+    }
+
+    void __stdcall ExecutionProviderImpl::BfxFlushAndWait() const noexcept
+    {
+        ORT_TRY
+        {
+            Flush();
+            m_context->GetCurrentCompletionEvent().WaitForSignal(m_cpuSyncSpinningEnabled);
+        }
+        ORT_CATCH_GENERIC {}
     }
 
     bool ExecutionProviderImpl::CpuSyncSpinningEnabled() const noexcept

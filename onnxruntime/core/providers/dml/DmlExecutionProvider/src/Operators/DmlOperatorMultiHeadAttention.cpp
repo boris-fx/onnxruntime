@@ -300,5 +300,7 @@ public:
     }
 };
 
-DML_OP_DEFINE_CREATION_FUNCTION(MultiHeadAttention, DmlOperatorMultiHeadAttention);
+// BFX: the registered factory is CreateMultiHeadAttention in OperatorRegistration.cpp, which hands the
+// subset in bfx/mha_flash_match.h to the bfx flash kernel and everything else to this one.
+DML_OP_DEFINE_CREATION_FUNCTION(MultiHeadAttentionDml, DmlOperatorMultiHeadAttention);
 } // namespace Dml

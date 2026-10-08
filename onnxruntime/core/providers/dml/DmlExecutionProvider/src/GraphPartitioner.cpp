@@ -16,6 +16,7 @@
 #include <dxgi1_6.h>
 #endif
 #include "GraphPartitioner.h"
+#include "Operators/bfx/mha_flash_match.h"
 
 //#define PRINT_PARTITON_INFO
 
@@ -514,6 +515,9 @@ namespace Dml
                     /*out*/ &isDmlGraphNode
                 );
             }
+
+            // BFX: the flash MHA kernel is a shader, not a DML operator, so its nodes cannot join a fused graph
+            if (isDmlGraphNode && bfx_ops::mha_flash::nodeIsCandidate(node)) { isDmlGraphNode = false; }
 
             if (isDmlNode) { ++bfxDmlNodes; }
             if (isDmlGraphNode) { ++bfxDmlGraphNodes; }

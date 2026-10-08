@@ -164,6 +164,8 @@ namespace Dml
         STDMETHOD_(bool, CustomHeapsSupported)() const noexcept final;
 
         STDMETHOD_(bool, MetacommandsEnabled)() const noexcept final;
+        STDMETHOD(GetCommandListForRecording)(_COM_Outptr_ ID3D12GraphicsCommandList** commandList) const noexcept final;
+        STDMETHOD_(void, BfxFlushAndWait)() const noexcept final;
         bool GraphCaptureEnabled() const noexcept;
         bool GraphCaptured(int graph_annotation_id) const;
         Status ReplayGraph(int graph_annotation_id);

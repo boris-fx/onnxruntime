@@ -25,6 +25,9 @@
 #include "bfx/rle_decode.h"
 #include "bfx/roto_union_forward.h"
 #include "bfx/roto_occ_grad.h"
+#include "bfx/mha_flash.h"
+#include "bfx/mha_chunked.h"
+#include "bfx/mha_tuned.h"
 
 using namespace Microsoft::WRL;
 
@@ -540,7 +543,43 @@ DML_OP_EXTERN_CREATION_FUNCTION(Shape);
 DML_OP_EXTERN_CREATION_FUNCTION(Size);
 DML_OP_EXTERN_CREATION_FUNCTION(QAttention);
 DML_OP_EXTERN_CREATION_FUNCTION(Attention);
-DML_OP_EXTERN_CREATION_FUNCTION(MultiHeadAttention);
+DML_OP_EXTERN_CREATION_FUNCTION(MultiHeadAttentionDml);
+
+// BFX: nodes in the subset of bfx/mha_flash_match.h run as one flash attention dispatch that never
+// materializes the scores; the rest go to DML_OPERATOR_MULTIHEAD_ATTENTION as before.
+void CALLBACK CreateMultiHeadAttention(IMLOperatorKernelCreationContext* kernelInfo, IMLOperatorKernel** opKernel)
+{
+    // a node inside a fused graph must describe itself as a DML operator
+    ComPtr<IMLOperatorKernelCreationContextPrivate> contextPrivate;
+    ORT_THROW_IF_FAILED(kernelInfo->QueryInterface(contextPrivate.GetAddressOf()));
+    const bool graphNode = contextPrivate->IsDmlGraphNode();
+
+    if (auto cfg = graphNode ? std::nullopt : bfx_ops::mha_flash::match(MLOperatorKernelCreationContext(kernelInfo), false))
+    {
+        const auto forced = bfx_ops::mha_flash::forcedKernel(*cfg);
+        if (!forced)
+        {
+            // measures flash / chunked / stock on this node's shape and picks from the stats, bfx/mha_tuned.h
+            auto kernel = wil::MakeOrThrow<bfx_ops::mha_tuned::kernel>(kernelInfo, *cfg, &CreateMultiHeadAttentionDml);
+            ORT_THROW_IF_FAILED(kernel.CopyTo(opKernel));
+            return;
+        }
+        if (*forced == bfx_ops::mha_flash::Kernel::Flash)
+        {
+            auto kernel = wil::MakeOrThrow<bfx_ops::mha_flash::kernel>(kernelInfo, *cfg);
+            ORT_THROW_IF_FAILED(kernel.CopyTo(opKernel));
+            return;
+        }
+        if (*forced == bfx_ops::mha_flash::Kernel::Chunked)
+        {
+            auto kernel = wil::MakeOrThrow<bfx_ops::mha_chunked::kernel>(kernelInfo, *cfg);
+            ORT_THROW_IF_FAILED(kernel.CopyTo(opKernel));
+            return;
+        }
+    }
+    CreateMultiHeadAttentionDml(kernelInfo, opKernel);
+}
+
 DML_OP_EXTERN_CREATION_FUNCTION(GroupQueryAttention);
 // DML_OP_EXTERN_CREATION_FUNCTION(NonZero);
 DML_OP_EXTERN_CREATION_FUNCTION(QuickGelu);
@@ -1371,6 +1410,8 @@ void RegisterDmlOperators(IMLOperatorRegistry* registry)
 
     bfx_ops::register_operator_kernel2<bfx_ops::roto_union_forward>(registry);
     bfx_ops::register_operator_kernel2<bfx_ops::roto_occ_grad>(registry);
+
+    bfx_ops::mha_flash::registerRelPos(registry);
 }
 
 } // namespace Dml

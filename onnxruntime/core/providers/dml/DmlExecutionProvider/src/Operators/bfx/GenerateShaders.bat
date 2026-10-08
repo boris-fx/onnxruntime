@@ -44,6 +44,15 @@ if "%1" == "DEBUG" (
     dxc.exe roto_occ_grad.hlsl                   -E roto_occ_grad                   -T cs_6_2                                          -Zi -Od -Qembed_debug -Fh GeneratedShaders/roto_occ_grad.h
     dxc.exe roto_occ_grad_reduce.hlsl            -E roto_occ_grad_reduce            -T cs_6_2                                          -Zi -Od -Qembed_debug -Fh GeneratedShaders/roto_occ_grad_reduce.h
 
+    dxc.exe mha_flash.hlsl                       -E mha_flash                       -T cs_6_2 -DHEAD_DIM=64 -DFP16=0                   -Zi -Od -Qembed_debug -Fh GeneratedShaders/mha_flash_d64_fp32.h
+    dxc.exe mha_flash.hlsl                       -E mha_flash                       -T cs_6_2 -DHEAD_DIM=64 -DFP16=1                   -Zi -Od -Qembed_debug -Fh GeneratedShaders/mha_flash_d64_fp16.h
+    dxc.exe mha_flash.hlsl                       -E mha_flash_combine               -T cs_6_2 -DHEAD_DIM=64 -DFP16=0                   -Zi -Od -Qembed_debug -Fh GeneratedShaders/mha_flash_combine_d64_fp32.h
+    dxc.exe mha_flash.hlsl                       -E mha_flash_combine               -T cs_6_2 -DHEAD_DIM=64 -DFP16=1                   -Zi -Od -Qembed_debug -Fh GeneratedShaders/mha_flash_combine_d64_fp16.h
+    dxc.exe mha_flash.hlsl                       -E mha_flash                       -T cs_6_2 -DHEAD_DIM=128 -DFP16=0                   -Zi -Od -Qembed_debug -Fh GeneratedShaders/mha_flash_d128_fp32.h
+    dxc.exe mha_flash.hlsl                       -E mha_flash                       -T cs_6_2 -DHEAD_DIM=128 -DFP16=1                   -Zi -Od -Qembed_debug -Fh GeneratedShaders/mha_flash_d128_fp16.h
+    dxc.exe mha_flash.hlsl                       -E mha_flash_combine               -T cs_6_2 -DHEAD_DIM=128 -DFP16=0                   -Zi -Od -Qembed_debug -Fh GeneratedShaders/mha_flash_combine_d128_fp32.h
+    dxc.exe mha_flash.hlsl                       -E mha_flash_combine               -T cs_6_2 -DHEAD_DIM=128 -DFP16=1                   -Zi -Od -Qembed_debug -Fh GeneratedShaders/mha_flash_combine_d128_fp16.h
+
 ) else (
     dxc.exe deform_conv2d_im2cols.hlsl           -E deform_conv2d_im2cols           -T cs_6_2 -Dscalar_t=float                         -O3 -Qstrip_reflect -Qstrip_debug -Qstrip_rootsignature -Fh GeneratedShaders/deform_conv2d_im2cols_fp32.h
     dxc.exe deform_conv2d_im2cols.hlsl           -E deform_conv2d_im2cols           -T cs_6_2 -Dscalar_t=float16_t -enable-16bit-types -O3 -Qstrip_reflect -Qstrip_debug -Qstrip_rootsignature -Fh GeneratedShaders/deform_conv2d_im2cols_fp16.h
@@ -69,4 +78,13 @@ if "%1" == "DEBUG" (
     dxc.exe roto_union_forward.hlsl              -E roto_union_forward              -T cs_6_2                                           -O3 -Qstrip_reflect -Qstrip_debug -Qstrip_rootsignature -Fh GeneratedShaders/roto_union_forward.h
     dxc.exe roto_occ_grad.hlsl                   -E roto_occ_grad                   -T cs_6_2                                           -O3 -Qstrip_reflect -Qstrip_debug -Qstrip_rootsignature -Fh GeneratedShaders/roto_occ_grad.h
     dxc.exe roto_occ_grad_reduce.hlsl            -E roto_occ_grad_reduce            -T cs_6_2                                           -O3 -Qstrip_reflect -Qstrip_debug -Qstrip_rootsignature -Fh GeneratedShaders/roto_occ_grad_reduce.h
+
+    dxc.exe mha_flash.hlsl                       -E mha_flash                       -T cs_6_2 -DHEAD_DIM=64 -DFP16=0                    -O3 -Qstrip_reflect -Qstrip_debug -Qstrip_rootsignature -Fh GeneratedShaders/mha_flash_d64_fp32.h
+    dxc.exe mha_flash.hlsl                       -E mha_flash                       -T cs_6_2 -DHEAD_DIM=64 -DFP16=1                    -O3 -Qstrip_reflect -Qstrip_debug -Qstrip_rootsignature -Fh GeneratedShaders/mha_flash_d64_fp16.h
+    dxc.exe mha_flash.hlsl                       -E mha_flash_combine               -T cs_6_2 -DHEAD_DIM=64 -DFP16=0                    -O3 -Qstrip_reflect -Qstrip_debug -Qstrip_rootsignature -Fh GeneratedShaders/mha_flash_combine_d64_fp32.h
+    dxc.exe mha_flash.hlsl                       -E mha_flash_combine               -T cs_6_2 -DHEAD_DIM=64 -DFP16=1                    -O3 -Qstrip_reflect -Qstrip_debug -Qstrip_rootsignature -Fh GeneratedShaders/mha_flash_combine_d64_fp16.h
+    dxc.exe mha_flash.hlsl                       -E mha_flash                       -T cs_6_2 -DHEAD_DIM=128 -DFP16=0                    -O3 -Qstrip_reflect -Qstrip_debug -Qstrip_rootsignature -Fh GeneratedShaders/mha_flash_d128_fp32.h
+    dxc.exe mha_flash.hlsl                       -E mha_flash                       -T cs_6_2 -DHEAD_DIM=128 -DFP16=1                    -O3 -Qstrip_reflect -Qstrip_debug -Qstrip_rootsignature -Fh GeneratedShaders/mha_flash_d128_fp16.h
+    dxc.exe mha_flash.hlsl                       -E mha_flash_combine               -T cs_6_2 -DHEAD_DIM=128 -DFP16=0                    -O3 -Qstrip_reflect -Qstrip_debug -Qstrip_rootsignature -Fh GeneratedShaders/mha_flash_combine_d128_fp32.h
+    dxc.exe mha_flash.hlsl                       -E mha_flash_combine               -T cs_6_2 -DHEAD_DIM=128 -DFP16=1                    -O3 -Qstrip_reflect -Qstrip_debug -Qstrip_rootsignature -Fh GeneratedShaders/mha_flash_combine_d128_fp16.h
 )
