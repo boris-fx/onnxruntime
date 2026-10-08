@@ -166,6 +166,7 @@ namespace Dml
         STDMETHOD_(bool, MetacommandsEnabled)() const noexcept final;
         STDMETHOD(GetCommandListForRecording)(_COM_Outptr_ ID3D12GraphicsCommandList** commandList) const noexcept final;
         STDMETHOD_(void, BfxFlushAndWait)() const noexcept final;
+        STDMETHOD_(int, BfxMhaKeyGroup)() const noexcept final;
         bool GraphCaptureEnabled() const noexcept;
         bool GraphCaptured(int graph_annotation_id) const;
         Status ReplayGraph(int graph_annotation_id);
@@ -195,6 +196,7 @@ namespace Dml
 
         // bfx: see core/providers/dml/bfx_dml_external_allocator.h. Set before CreatePreferredAllocators()
         void BfxSetExternalAllocator(const BfxDmlExternalAllocator* allocator) { m_bfxExternalAllocator = allocator; }
+        void BfxSetMhaKeyGroup(int keyGroup) { m_bfxMhaKeyGroup = keyGroup; }
         const BfxDmlExternalAllocator* BfxGetExternalAllocator() const { return m_bfxExternalAllocator; }
 
     private:
@@ -213,6 +215,7 @@ namespace Dml
         bool m_isMcdmDevice = false;
         bool m_areCustomHeapsSupported = false;
         bool m_areMetacommandsEnabled = true;
+        int m_bfxMhaKeyGroup = -1; // bfx, -1 = not set
         int m_currentGraphAnnotationId = 0;
         bool m_native16BitShaderOpsSupported = false;
         bool m_graphCaptured = false;

@@ -42,11 +42,11 @@ constexpr const char* kCandidateNames[kNumCandidates] = {"flash", "chunked", "st
 struct Stat
 {
     bool timed = false;
-    double ms = std::numeric_limits<double>::infinity();   // stays infinite if the candidate failed
+    double ms = std::numeric_limits<double>::infinity();
 };
 
 // device LUID + everything that changes a candidate's cost
-using Key = std::tuple<uint32_t, int32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, bool, bool>;
+using Key = std::tuple<uint32_t, int32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, bool, bool, uint32_t>;
 using Stats = std::array<Stat, kNumCandidates>;
 
 inline std::mutex& statsMutex() { static std::mutex m; return m; }
@@ -99,6 +99,25 @@ inline uint64_t memoryCeilingBytes(ID3D12Device* device)
     return it->second;
 }
 
+// The flash shader computes a whole node in ONE dispatch, and a dispatch that runs past the system's TDR delay
+// (2 s by default) gets the device removed. Its rate is about 3e11 of these units a second on an RTX 3060 Ti
+// (head 128), so the default keeps a dispatch near 0.1 s there and under a second on a card several times slower.
+// Nodes that large are where the chunked GEMMs win anyway (12 heads x 128 on that card: from 4860 tokens up).
+//   BFX_DML_MHA_FLASH_MAX_WORK   in units of 1e9, default 30
+inline uint64_t flashWork(const Config& c) { return uint64_t(c.batch) * c.numHeads * c.seqQ * c.seqKv * c.headDim; }
+
+inline uint64_t flashWorkLimit()
+{
+    static const uint64_t v = [] {
+        const auto s = envValue("BFX_DML_MHA_FLASH_MAX_WORK");
+        return uint64_t(s.empty() ? 30 : std::max(1, std::atoi(s.c_str()))) * 1000000000ull;
+    }();
+    return v;
+}
+
+// 4860 keys measured fine (0.26% against CUDA, the same as full precision), 10800 not (4.6%)
+constexpr uint32_t kStockMaxKeysHalf = 8192;
+
 // what each candidate allocates for the node, from its shape
 inline std::array<uint64_t, kNumCandidates> scratchBytes(const Config& c)
 {
@@ -112,7 +131,7 @@ inline std::array<uint64_t, kNumCandidates> scratchBytes(const Config& c)
         const uint32_t splits = std::min(roto::gridFor(targetGroups(), groups), roto::gridFor(c.seqKv, kBlockK));
         if (splits > 1) { flash = uint64_t(splits) * c.batch * c.numHeads * c.seqQ * (c.headDim + 2) * sizeof(float); }
     }
-    return {flash, 2 * std::min<uint64_t>(scores, mha_chunked::chunkBudgetBytes()), scores};
+    return {flash, 2 * std::min<uint64_t>(scores, mha_chunked::chunkBudgetBytes(c)), scores};
 }
 
 inline Candidate decide(const Stats& stats, const std::array<uint64_t, kNumCandidates>& mem, uint64_t ceiling)
@@ -150,16 +169,27 @@ public:
         ORT_THROW_IF_FAILED(provider->GetD3DDevice(m_device.GetAddressOf()));
 
         const LUID luid = m_device->GetAdapterLuid();
-        m_key = Key{luid.LowPart, luid.HighPart, cfg.batch, cfg.numHeads, cfg.headDim, cfg.seqQ, cfg.seqKv, cfg.fp16, cfg.hasBias};
+        const uint32_t keyGroup = cfg.fp16 ? std::min(mha_chunked::keyGroup(provider.Get()), cfg.seqKv) : cfg.seqKv;
+        m_key = Key{luid.LowPart, luid.HighPart, cfg.batch, cfg.numHeads, cfg.headDim, cfg.seqQ, cfg.seqKv, cfg.fp16, cfg.hasBias, keyGroup};
         m_mem = scratchBytes(cfg);
 
         // a candidate that cannot be built is simply absent
         auto build = [](auto&& make) -> ComPtr<IMLOperatorKernel> {
-            try { return make(); } catch (...) { return nullptr; }
+            try { return make(); } catch (...) { caught("building a kernel"); return nullptr; }
         };
-        m_candidates[kFlash] = build([&] { ComPtr<IMLOperatorKernel> k = wil::MakeOrThrow<mha_flash::kernel>(context, cfg); return k; });
         m_candidates[kChunked] = build([&] { ComPtr<IMLOperatorKernel> k = wil::MakeOrThrow<mha_chunked::kernel>(context, cfg); return k; });
-        m_candidates[kStock] = build([&] { ComPtr<IMLOperatorKernel> k; stockFactory(context, k.GetAddressOf()); return k; });
+        // DirectML's operator sums over every key in half precision: past kStockMaxKeysHalf its result is off by
+        // several percent (mha_chunked.h, keyGroup), so it is left out there unless it is all there is, or the session
+        // asked for sums over every key anyway
+        if (!cfg.fp16 || cfg.seqKv <= kStockMaxKeysHalf || keyGroup == cfg.seqKv || !m_candidates[kChunked])
+        {
+            m_candidates[kStock] = build([&] { ComPtr<IMLOperatorKernel> k; stockFactory(context, k.GetAddressOf()); return k; });
+        }
+        // the shader is one dispatch: past flashWorkLimit() it is not even timed, unless it is all there is
+        if (isSupportedHeadDim(cfg.headDim) && (flashWork(cfg) <= flashWorkLimit() || (!m_candidates[kChunked] && !m_candidates[kStock])))
+        {
+            m_candidates[kFlash] = build([&] { ComPtr<IMLOperatorKernel> k = wil::MakeOrThrow<mha_flash::kernel>(context, cfg); return k; });
+        }
     }
 
     STDMETHOD(Compute)(IMLOperatorKernelContext* context)
@@ -195,9 +225,11 @@ public:
                     provider->BfxFlushAndWait();
                     best = std::min(best, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
                 }
+                // a failure is not kept: it may be this moment's (no memory left for the kernel's buffers)
+                if (!std::isfinite(best)) { continue; }
                 stats[i].timed = true;
                 stats[i].ms = best;
-                if (std::isfinite(best)) { lastRun = static_cast<int>(i); }
+                lastRun = static_cast<int>(i);
                 std::lock_guard<std::mutex> lock(statsMutex());
                 statsCache()[m_key][i] = stats[i];
             }
@@ -212,7 +244,7 @@ public:
         }
         catch (...)
         {
-            return E_FAIL;
+            return caught("tuned");
         }
     }
 

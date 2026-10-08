@@ -63,6 +63,9 @@ struct DMLProviderFactory : IExecutionProviderFactory {
     // bfx: see core/providers/dml/bfx_dml_external_allocator.h
     const auto bfx_external_allocator = config_options.GetConfigOrDefault(kBfxDmlExternalAllocator, "");
     if (!bfx_external_allocator.empty()) bfx_external_allocator_ = reinterpret_cast<const BfxDmlExternalAllocator*>(std::stoull(bfx_external_allocator));
+    // bfx: keys per half precision sum in the chunked attention kernel (bfx/mha_chunked.h, keyGroup); 0 = all in one
+    const auto bfx_mha_key_group = config_options.GetConfigOrDefault("ep.dml.bfx_mha_fp16_key_group", "");
+    if (!bfx_mha_key_group.empty()) bfx_mha_key_group_ = std::max(0, std::stoi(bfx_mha_key_group));
   }
 
   ~DMLProviderFactory() override {}
@@ -83,6 +86,7 @@ struct DMLProviderFactory : IExecutionProviderFactory {
   bool disable_memory_arena_ = false;
   bool python_api_ = false;
   const BfxDmlExternalAllocator* bfx_external_allocator_ = nullptr; // bfx
+  int bfx_mha_key_group_ = -1; // bfx, -1 = not set
 };
 
 std::unique_ptr<IExecutionProvider> DMLProviderFactory::CreateProvider() {
@@ -105,6 +109,7 @@ std::unique_ptr<IExecutionProvider> DMLProviderFactory::CreateProvider() {
 
   auto provider = Dml::CreateExecutionProvider(dml_device_.Get(), execution_context.Get(), metacommands_enabled_, graph_capture_enabled_, cpu_sync_spinning_enabled_, disable_memory_arena_);
   if (bfx_external_allocator_) Dml::BfxSetExternalAllocator(provider.get(), bfx_external_allocator_); // bfx
+  if (bfx_mha_key_group_ >= 0) Dml::BfxSetMhaKeyGroup(provider.get(), bfx_mha_key_group_); // bfx
   return provider;
 }
 

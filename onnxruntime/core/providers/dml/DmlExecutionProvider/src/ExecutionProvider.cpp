@@ -1209,6 +1209,11 @@ namespace Dml
         ORT_CATCH_RETURN
     }
 
+    int __stdcall ExecutionProviderImpl::BfxMhaKeyGroup() const noexcept
+    {
+        return m_bfxMhaKeyGroup;
+    }
+
     void __stdcall ExecutionProviderImpl::BfxFlushAndWait() const noexcept
     {
         ORT_TRY
@@ -1347,6 +1352,11 @@ namespace Dml
     void BfxSetExternalAllocator(onnxruntime::IExecutionProvider* provider, const BfxDmlExternalAllocator* allocator)
     {
         static_cast<Dml::ExecutionProvider*>(provider)->GetImpl()->BfxSetExternalAllocator(allocator);
+    }
+
+    void BfxSetMhaKeyGroup(onnxruntime::IExecutionProvider* provider, int keyGroup)
+    {
+        static_cast<Dml::ExecutionProvider*>(provider)->GetImpl()->BfxSetMhaKeyGroup(keyGroup);
     }
 
     void ReleaseCompletedReferences(onnxruntime::IExecutionProvider * provider)

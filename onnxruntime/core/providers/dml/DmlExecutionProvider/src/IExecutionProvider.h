@@ -86,5 +86,8 @@ namespace Dml
         // BFX: submit everything recorded so far and block until the GPU has finished it, so an internal
         // operator can time its own work (bfx/mha_tuned.h).
         STDMETHOD_(void, BfxFlushAndWait)() const noexcept = 0;
+
+        // BFX: the session's "ep.dml.bfx_mha_fp16_key_group" (bfx/mha_chunked.h, keyGroup); -1 = not set
+        STDMETHOD_(int, BfxMhaKeyGroup)() const noexcept = 0;
     };
 } // namespace Dml

@@ -12,7 +12,9 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <exception>
 #include <optional>
 #include <string>
 #include <vector>
@@ -46,6 +48,7 @@ enum RelPosInputIndex : uint32_t
 
 // head sizes with compiled shader variants (GenerateShaders.bat)
 constexpr bool isSupportedHeadDim(int64_t d) { return d == 64 || d == 128; }
+constexpr uint64_t kChunkedOnlyMinScoreBytes = 256ull << 20;
 
 inline std::string envValue(const char* name)
 {
@@ -55,6 +58,20 @@ inline std::string envValue(const char* name)
     if (_dupenv_s(&v, &len, name) == 0 && v) { r = v; }
     free(v);
     return r;
+}
+
+// For a catch (...) block: E_FAIL, and with BFX_DML_MHA_LOG=1 what was thrown
+inline long caught(const char* where)
+{
+    static const bool log = [] { const auto s = envValue("BFX_DML_MHA_LOG"); return !s.empty() && s != "0"; }();
+    if (log)
+    {
+        try { throw; }
+        catch (const std::exception& e) { fprintf(stderr, "[bfx mha] %s: %s\n", where, e.what()); }
+        catch (...) { fprintf(stderr, "[bfx mha] %s: unknown exception\n", where); }
+        fflush(stderr);
+    }
+    return static_cast<long>(0x80004005L);   // E_FAIL
 }
 
 // BFX_DML_DISABLE_FLASH_MHA=1 sends every node back to DirectML's own operator (A/B testing);
@@ -120,9 +137,19 @@ inline std::optional<Config> match(const Description& n)
     const int64_t hidden = n.q[2];
     if (hidden < 0 || hidden % n.numHeads != 0) { return std::nullopt; }
     const int64_t headDim = hidden / n.numHeads;
-    if (!isSupportedHeadDim(headDim)) { return std::nullopt; }
     if (!same(n.k[2], hidden) || !same(n.v[2], hidden)) { return std::nullopt; }
     if (!same(n.q[0], n.k[0]) || !same(n.q[0], n.v[0]) || !same(n.k[1], n.v[1])) { return std::nullopt; }
+    if (!isSupportedHeadDim(headDim))
+    {
+        // no shader for this head size: only the chunked kernel takes it, and only where DirectML's operator would
+        // materialize a score matrix of kChunkedOnlyMinScoreBytes or more (a VAE's one head of 384 at 1088p: 2 GB a frame)
+        if (n.relPos) { return std::nullopt; }
+        if (n.q[0] >= 0 && n.q[1] >= 0 && n.k[1] >= 0 &&
+            uint64_t(n.q[0]) * uint64_t(n.numHeads) * uint64_t(n.q[1]) * uint64_t(n.k[1]) * (n.isFloat16 ? 2 : 4) < kChunkedOnlyMinScoreBytes)
+        {
+            return std::nullopt;
+        }
+    }
 
     Config c;
     c.batch = static_cast<uint32_t>(n.q[0] < 0 ? 0 : n.q[0]);
@@ -176,10 +203,11 @@ inline std::optional<Kernel> forcedKernel(const Config& c)
 {
     if (c.relPosW) { return Kernel::Flash; }
     static const std::string mode = envValue("BFX_DML_MHA_MODE");
-    if (mode == "flash") { return Kernel::Flash; }
+    const bool shader = isSupportedHeadDim(c.headDim);
+    if (mode == "flash") { return shader ? Kernel::Flash : Kernel::Chunked; }
     if (mode == "chunked") { return Kernel::Chunked; }
     if (mode == "stock") { return Kernel::Stock; }
-    if (mode == "hybrid") { return c.numHeads == 1 ? Kernel::Chunked : Kernel::Flash; }
+    if (mode == "hybrid") { return c.numHeads == 1 || !shader ? Kernel::Chunked : Kernel::Flash; }
     return std::nullopt;
 }
 

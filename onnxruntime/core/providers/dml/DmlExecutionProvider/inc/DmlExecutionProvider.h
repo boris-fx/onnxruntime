@@ -42,6 +42,7 @@ namespace Dml
     void FlushContext(onnxruntime::IExecutionProvider* provider);
     // bfx: see core/providers/dml/bfx_dml_external_allocator.h
     void BfxSetExternalAllocator(onnxruntime::IExecutionProvider* provider, const BfxDmlExternalAllocator* allocator);
+    void BfxSetMhaKeyGroup(onnxruntime::IExecutionProvider* provider, int keyGroup);
     void ReleaseCompletedReferences(onnxruntime::IExecutionProvider* provider);
 
     onnxruntime::common::Status CopyTensor(
