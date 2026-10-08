@@ -51,6 +51,10 @@ namespace Dml
         // bfx: allocate from the client's allocator instead of the buckets, see bfx_dml_external_allocator.h
         void BfxSetExternalAllocator(const BfxDmlExternalAllocator* allocator) { m_bfxExternalAllocator = allocator; }
 
+        // bfx: Alloc() for a buffer its kernel keeps across runs (an operator's persistent resource): a client's
+        // allocator is asked for a persistent one, see bfx_dml_external_allocator.h
+        void* BfxAllocPersistent(size_t size, AllocatorRoundingMode roundingMode);
+
     public: // onnxruntime::IAllocator
         void* Alloc(size_t size, AllocatorRoundingMode roundingMode);
         void* Alloc(size_t size) final;

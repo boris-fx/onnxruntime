@@ -95,7 +95,20 @@ namespace Dml
         {
             // bfx: the client's allocator decides what to pool and reuse, see bfx_dml_external_allocator.h
             bucketSize = (size + 3) & ~3;
-            resourceWrapper = BfxAllocResourceWrapper(*m_bfxExternalAllocator, onnxruntime::narrow<size_t>(bucketSize));
+            bool aliased = false;
+            resourceWrapper = BfxAllocResourceWrapper(*m_bfxExternalAllocator, onnxruntime::narrow<size_t>(bucketSize), aliased);
+            if (aliased)
+            {
+                // The buffer is placed over memory another buffer was in until this thread gave it back. The
+                // barrier goes on the command list now: after all the work recorded for that buffer - none is
+                // recorded for a buffer once another has been allocated after it was given back - and before any
+                // that will be recorded for this one. Work that reaches the queue by another route (a fused
+                // graph's own command list) is executed behind what has been recorded here, see
+                // DmlCommandRecorder::ExecuteCommandList.
+                ORT_THROW_HR_IF(E_UNEXPECTED, m_context->IsClosed());
+                const D3D12_RESOURCE_BARRIER barrier = CD3DX12_RESOURCE_BARRIER::Aliasing(nullptr, resourceWrapper->GetD3D12Resource());
+                m_context->ResourceBarrier(gsl::make_span(&barrier, 1));
+            }
             resourceId = ++m_currentResourceId;
         }
         // Use a pooled resource if the size (post rounding, if requested) matches a bucket size
@@ -144,6 +157,35 @@ namespace Dml
             this,
             ++m_currentAllocationId,
             resourceId,
+            resourceWrapper.Get(),
+            size
+        );
+
+    #if _DEBUG
+        m_outstandingAllocationsById[allocInfo->GetId()] = allocInfo.Get();
+    #endif
+
+        return allocInfo.Detach();
+    }
+
+    // bfx
+    void* BucketizedBufferAllocator::BfxAllocPersistent(size_t size, AllocatorRoundingMode roundingMode)
+    {
+        if (!m_bfxExternalAllocator)
+        {
+            return Alloc(size, roundingMode);
+        }
+
+        size = std::max<size_t>(1, size);
+        const uint64_t bufferSize = (size + 3) & ~3;
+        ComPtr<DmlResourceWrapper> resourceWrapper;
+        Dml::SafeMakeOrThrow<DmlCommittedResourceWrapper>(
+            BfxAllocPersistentResource(*m_bfxExternalAllocator, onnxruntime::narrow<size_t>(bufferSize))).As(&resourceWrapper);
+
+        ComPtr<AllocationInfo> allocInfo = Dml::SafeMakeOrThrow<AllocationInfo>(
+            this,
+            ++m_currentAllocationId,
+            ++m_currentResourceId,
             resourceWrapper.Get(),
             size
         );

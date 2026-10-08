@@ -41,7 +41,7 @@ namespace DmlGraphFusionHelper
         // bfx: from the client's allocator if it has one, see bfx_dml_external_allocator.h
         if (const auto* external = provider->BfxGetExternalAllocator())
         {
-            buffer = BfxAllocResource(*external, static_cast<size_t>(resourceDesc.Width), /*persistent*/ true);
+            buffer = BfxAllocPersistentResource(*external, static_cast<size_t>(resourceDesc.Width));
         }
         else
         ORT_THROW_IF_FAILED(d3dDevice->CreateCommittedResource(

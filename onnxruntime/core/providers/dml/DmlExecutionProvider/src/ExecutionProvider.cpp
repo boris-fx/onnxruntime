@@ -150,7 +150,8 @@ namespace Dml
         ORT_TRY
         {
         ComPtr<IUnknown> allocation;
-        allocation.Attach(static_cast<IUnknown* >(m_allocator->Alloc(size, roundingMode)));
+        // bfx: every caller wants a persistent resource, which its kernel keeps across runs
+        allocation.Attach(static_cast<IUnknown* >(m_allocator->BfxAllocPersistent(size, roundingMode)));
 
         const auto* allocInfo = m_allocator->DecodeDataHandle(allocation.Get());
 

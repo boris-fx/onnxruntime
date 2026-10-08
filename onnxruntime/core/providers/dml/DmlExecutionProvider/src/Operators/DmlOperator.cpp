@@ -242,6 +242,7 @@ namespace Dml
             if (!m_persistentResource || m_persistentResource->GetDesc().Width < persistentResourceSize)
             {
                 m_persistentResource = nullptr;
+                m_persistentResourcePoolingUnk = nullptr; // bfx: GetAddressOf() below does not release the one it had
                 ORT_THROW_IF_FAILED(m_executionProvider->AllocatePooledResource(
                     static_cast<size_t>(persistentResourceSize),
                     AllocatorRoundingMode::Enabled,
