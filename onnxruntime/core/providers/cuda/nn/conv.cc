@@ -242,7 +242,8 @@ Status Conv<T, Layout>::CreateCudnnFeExecutionPlan(const onnxruntime::TensorShap
     return Status(common::StatusCategory::ONNXRUNTIME, common::StatusCode::EP_FAIL, message);
   }
 
-  if (!use_tf32) s_.cudnn_fe_graph->deselect_numeric_notes({cudnn_frontend::NumericalNote_t::TENSOR_CORE});
+  // BFX: TF32 is a precision of fp32 convolutions only; fp16 / bf16 ones keep their tensor cores
+  if (!use_tf32 && data_type == cudnn_frontend::DataType_t::FLOAT) s_.cudnn_fe_graph->deselect_numeric_notes({cudnn_frontend::NumericalNote_t::TENSOR_CORE});
 
   try {
     CUDNN_FE_CALL_THROW(s_.cudnn_fe_graph->check_support(handle));
