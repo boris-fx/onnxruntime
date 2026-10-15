@@ -280,6 +280,20 @@ namespace Dml
             }
         }
 
+        // BFX: the values a subgraph reads from this graph by name are inputs too: the partition making one must
+        // export it, and an initializer it reads is not this partition's alone to take
+        for (const auto* arg : node.ImplicitInputDefs())
+        {
+            const std::string& argName = arg->Name();
+            auto inputPartition = nodeNameToPartitionMap.find(argName);
+            if (inputPartition != nodeNameToPartitionMap.end())
+            {
+                inputPartition->second->GetRootMergedPartition()->SetFinalized();
+                inputPartition->second->GetRootMergedPartition()->AddOutput(argName);
+            }
+            partition->AddInput(argName);
+        }
+
         partition->SetFinalized();
         AddNodeOutputsToPartitionMap(node, partition.get(), nodeNameToPartitionMap);
 
@@ -414,18 +428,94 @@ namespace Dml
     // one partition PER NODE. Nothing else reports it: ORT's own "Node placements" log says which
     // EP took a node, not whether the DML EP could fuse it. Read with free_dim_overrides on and
     // off to see what pinning an axis actually bought.
+    static bool bfxEnvFlag(const char* name, bool fallback)
+    {
+        size_t len = 0;
+        char* v = nullptr;
+        const bool present = _dupenv_s(&v, &len, name) == 0 && v != nullptr && len > 1;
+        const bool on = present ? v[0] != '0' : fallback;
+        free(v);
+        return on;
+    }
+
     static bool bfxCensusEnabled()
     {
-        static const bool enabled = []
-        {
-            size_t len = 0;
-            char* v = nullptr;
-            const bool present = _dupenv_s(&v, &len, "BFX_DML_PARTITION_CENSUS") == 0 && v != nullptr;
-            const bool on = present && len > 1 && v[0] != '0';
-            free(v);
-            return on;
-        }();
+        static const bool enabled = bfxEnvFlag("BFX_DML_PARTITION_CENSUS", false);
         return enabled;
+    }
+
+    // BFX: fuse around Scan/Loop/If nodes too (their implicit inputs are handled in CreatePartitionAndFinalizeInputs).
+    // Upstream fuses nothing in such a graph, and records the whole run into one command list.
+    // BFX_DML_SUBGRAPH_FUSION=0 for upstream's behaviour.
+    static bool bfxSubgraphFusionEnabled()
+    {
+        static const bool enabled = bfxEnvFlag("BFX_DML_SUBGRAPH_FUSION", true);
+        return enabled;
+    }
+
+    // BFX: a fused partition runs as one submission, and Windows resets the device when one runs past TdrDelay (2 s
+    // by default). So a partition is closed once its estimated cost reaches BFX_DML_PARTITION_MAX_MS (0 = no cap) of
+    // a slow reference device: BFX_DML_PARTITION_TFLOPS for MatMul/Gemm/Conv FLOPs, BFX_DML_PARTITION_GBPS for the
+    // bytes every node reads and writes.
+    static double bfxEnvNumber(const char* name, double fallback)
+    {
+        size_t len = 0;
+        char* v = nullptr;
+        double r = fallback;
+        if (_dupenv_s(&v, &len, name) == 0 && v != nullptr && len > 1) { r = atof(v); }
+        free(v);
+        return r;
+    }
+
+    static double bfxPartitionMaxUs()
+    {
+        static const double v = bfxEnvNumber("BFX_DML_PARTITION_MAX_MS", 250.0) * 1e3;
+        return v;
+    }
+
+    static double bfxNodeCostUs(const onnxruntime::Node& node, const GraphNodeProperties& props)
+    {
+        static const double flopsPerUs = bfxEnvNumber("BFX_DML_PARTITION_TFLOPS", 1.0) * 1e6;
+        static const double bytesPerUs = bfxEnvNumber("BFX_DML_PARTITION_GBPS", 100.0) * 1e3;
+        const auto& ins = props.inputShapes;
+        const auto& outs = props.outputShapes;
+        auto count = [](const std::vector<uint32_t>& shape) {
+            double n = 1;
+            for (uint32_t d : shape) { n *= d; }
+            return n;
+        };
+        const auto* type = node.InputDefs().empty() ? nullptr : node.InputDefs()[0]->TypeAsProto();
+        const bool half = type && type->has_tensor_type() && type->tensor_type().elem_type() == ONNX_NAMESPACE::TensorProto_DataType_FLOAT16;
+        double bytes = 0;
+        for (size_t i = 0; i < ins.EdgeCount(); i++) { bytes += count(ins.GetShape(i)); }
+        for (size_t i = 0; i < outs.EdgeCount(); i++) { bytes += count(outs.GetShape(i)); }
+        bytes *= half ? 2 : 4;
+
+        double flops = 0;
+        const std::string& op = node.OpType();
+        if (outs.EdgeCount() > 0 && ins.EdgeCount() > 1 && !ins.GetShape(0).empty())
+        {
+            const double out = count(outs.GetShape(0));
+            const auto& a = ins.GetShape(0);
+            const auto& w = ins.GetShape(1);
+            if (op.find("ConvTranspose") != std::string::npos && w.size() > 1)
+            {
+                flops = 2 * count(a) * count(std::vector<uint32_t>(w.begin() + 1, w.end()));
+            }
+            else if (op.find("Conv") != std::string::npos && w.size() > 1)
+            {
+                flops = 2 * out * count(std::vector<uint32_t>(w.begin() + 1, w.end()));
+            }
+            else if (op.find("MatMul") != std::string::npos || op.find("Gemm") != std::string::npos)
+            {
+                const auto* attr = node.GetAttributes().count("K") ? &node.GetAttributes().at("K") : nullptr;
+                double k = attr ? static_cast<double>(attr->i()) : a.back();
+                const auto* transA = node.GetAttributes().count("transA") ? &node.GetAttributes().at("transA") : nullptr;
+                if (transA && transA->i() && a.size() >= 2) { k = a[a.size() - 2]; }
+                flops = 2 * out * k;
+            }
+        }
+        return flops / flopsPerUs + bytes / bytesPerUs;
     }
 
     std::vector<std::unique_ptr<GraphPartition>>
@@ -482,7 +572,8 @@ namespace Dml
         // decides whether it can be FUSED into one DML graph dispatch or has to be dispatched on its
         // own, which is the difference free_dim_overrides / a static export actually makes. Counting
         // it is the only way to see that from outside - there is no other log that reports it.
-        size_t bfxTotalNodes = 0, bfxDmlNodes = 0, bfxDmlGraphNodes = 0;
+        size_t bfxTotalNodes = 0, bfxDmlNodes = 0, bfxDmlGraphNodes = 0, bfxCapSplits = 0;
+        std::unordered_map<GraphPartition*, double> bfxCostUs;  // estimated cost of each open partition (root)
         std::vector<std::string> bfxRejected;
 
         // Build up partitions while traversing the graph.
@@ -529,7 +620,7 @@ namespace Dml
             // The partitioning algorithm does not currently consider such inputs. Transferring shared initializers
             // for partitions could also cause problems.  Note, operators with subgraphs are currently not efficient
             // anyhow due to CPU/GPU copies.
-            if (containsSubgraph || !isDmlGraphNode)
+            if ((containsSubgraph && !bfxSubgraphFusionEnabled()) || node.ContainsSubgraph() || !isDmlGraphNode)
             {
                 partitions.push_back(CreatePartitionAndFinalizeInputs(node, isDmlNode, false, nodeNameToPartitionMap));
                 continue;
@@ -544,9 +635,28 @@ namespace Dml
 
             std::vector<GraphPartition*> inputNonFinalPartitions = GetNonFinalizedInputPartitions(node, nodeNameToPartitionMap);
 
+            // BFX: past the cost cap, the partitions this node would join are closed and it starts a new one.
+            // Closed, not just left: a later node joining one of them could otherwise form a cycle through this one.
+            const double bfxNodeCost = bfxPartitionMaxUs() > 0 ? bfxNodeCostUs(node, graphNodePropertyMap[&node]) : 0;
+            double bfxTotalCost = bfxNodeCost;
+            if (!inputNonFinalPartitions.empty() && bfxPartitionMaxUs() > 0)
+            {
+                std::set<GraphPartition*> roots;
+                for (auto* p : inputNonFinalPartitions) { roots.insert(p->GetRootMergedPartition()); }
+                for (auto* r : roots) { bfxTotalCost += bfxCostUs[r]; }
+                if (bfxTotalCost > bfxPartitionMaxUs() && bfxTotalCost > bfxNodeCost)
+                {
+                    for (auto* r : roots) { r->SetFinalized(); }
+                    inputNonFinalPartitions.clear();
+                    bfxTotalCost = bfxNodeCost;
+                    ++bfxCapSplits;
+                }
+            }
+
             if (inputNonFinalPartitions.empty())
             {
                 partitions.push_back(CreateNewPartitionWithFinalizedInputPartitions(node, graphOutputs, nodeNameToPartitionMap));
+                bfxCostUs[partitions.back().get()] = bfxNodeCost;
             }
             else
             {
@@ -592,6 +702,7 @@ namespace Dml
                 {
                     firstNonFinalInputPartition->Merge(gsl::span<GraphPartition*>(&inputNonFinalPartitions[1], inputNonFinalPartitions.size() - 1));
                 }
+                bfxCostUs[firstNonFinalInputPartition] = bfxTotalCost;
             }
         }
 
@@ -610,7 +721,7 @@ namespace Dml
             msg << "[bfx] partition census: " << bfxTotalNodes << " nodes, " << bfxDmlNodes
                 << " on DML, " << bfxDmlGraphNodes << " fusable -> " << partitions.size()
                 << " partitions (" << bfxFusable << " fused, holding " << bfxFusedNodes
-                << " nodes). rejected op types:";
+                << " nodes, " << bfxCapSplits << " closed at the cost cap). rejected op types:";
             for (const auto& t : bfxRejected) { msg << " " << t; }
             msg << std::endl;
             printf("%s", msg.str().c_str());
