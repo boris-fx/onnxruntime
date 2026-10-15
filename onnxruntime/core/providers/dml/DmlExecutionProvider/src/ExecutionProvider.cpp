@@ -6,6 +6,7 @@
 #include "IExecutionProvider.h"
 #include "ExecutionProvider.h"
 #include "Operators/bfx/mha_flash_match.h"
+#include "BfxSubmitStats.h"
 #include "PooledUploadHeap.h"
 #include "ReadbackHeap.h"
 #include "ExecutionContext.h"
@@ -1322,6 +1323,7 @@ namespace Dml
         // Flush any pending work to the GPU, but don't block for completion, permitting it
         // to overlap other work.
         Flush();
+        if (BfxSubmitStats::Enabled()) { BfxSubmitStats::PrintAndReset(); }
         return onnxruntime::common::Status::OK();
     }
 

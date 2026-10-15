@@ -96,6 +96,10 @@ namespace Dml
         Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> m_cachedCommandList;
 
         void SetDescriptorHeap(ID3D12DescriptorHeap* descriptorHeap);
+
+        // BFX: submits what is recorded once it holds BfxSubmitStats::MaxOpsPerSubmission() operators
+        void BfxSubmitIfFull();
+        uint32_t m_bfxOpsInCurrentCommandList = 0;
     };
 
 } // namespace Dml

@@ -13,6 +13,7 @@
 #include "core/providers/dml/DmlExecutionProvider/inc/MLOperatorAuthor.h"
 
 #include "MLOperatorAuthorImpl.h"
+#include "BfxSubmitStats.h"
 #include "core/providers/dml/OperatorAuthorHelper/MLOperatorAuthorPrivate.h"
 
 using namespace Microsoft::WRL;
@@ -2510,6 +2511,7 @@ namespace Windows::AI::MachineLearning::Adapter
 
     onnxruntime::Status AbiOpKernel::Compute(onnxruntime::OpKernelContext* context) const
     {
+        if (Dml::BfxSubmitStats::Enabled()) { Dml::BfxSubmitStats::KernelRan(Node().Name() + " (" + Node().OpType() + ")"); }
         auto winmlProviderCapture = m_winmlProvider;
         auto internalOpCapture = m_internalOperator;
 

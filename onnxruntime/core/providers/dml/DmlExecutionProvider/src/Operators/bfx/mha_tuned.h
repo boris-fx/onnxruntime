@@ -28,6 +28,7 @@
 
 #include "mha_flash.h"
 #include "mha_chunked.h"
+#include "../../BfxSubmitStats.h"
 
 namespace bfx_ops {
 namespace mha_tuned {
@@ -240,7 +241,16 @@ public:
             log(stats, ceiling, choice);
 
             if (lastRun == static_cast<int>(choice)) { return S_OK; }   // its output is already in place
-            return m_candidates[choice]->Compute(context);
+            // stats: the node as a submission of its own, to time it
+            const bool submitStats = Dml::BfxSubmitStats::Enabled();
+            if (submitStats) { provider->Flush(); }
+            const HRESULT hr = m_candidates[choice]->Compute(context);
+            if (submitStats)
+            {
+                Dml::BfxSubmitStats::g_mhaInList = true;
+                provider->Flush();
+            }
+            return hr;
         }
         catch (...)
         {

@@ -5,6 +5,7 @@
 #include "DmlCommandRecorder.h"
 #include "CommandQueue.h"
 #include "BucketizedBufferAllocator.h"
+#include "BfxSubmitStats.h"
 
 using namespace Dml;
 
@@ -32,6 +33,8 @@ void DmlCommandRecorder::InitializeOperator(
     const DML_BINDING_DESC& persistentResourceBinding,
     const DML_BINDING_DESC& inputArrayBinding)
 {
+    BfxSubmitIfFull();
+    ++m_bfxOpsInCurrentCommandList;
     // Reset the initializer to reference the input operator.
     IDMLCompiledOperator* ops[] = { op };
     ORT_THROW_IF_FAILED(m_initializer->Reset(ARRAYSIZE(ops), ops));
@@ -96,6 +99,7 @@ void DmlCommandRecorder::InitializeOperator(
     SetDescriptorHeap(descriptorRange.heap);
     m_recorder->RecordDispatch(m_currentCommandList.Get(), m_initializer.Get(), bindingTable.Get());
     m_operationsRecordedInCurrentCommandList = true;
+    BfxSubmitStats::OpRecorded();
 
     // Barrier if there's an output (i.e. persistent resource), or if any temps are used.
     if ((persistentResourceBinding.Type != DML_BINDING_TYPE_NONE) ||
@@ -112,6 +116,8 @@ void DmlCommandRecorder::ExecuteOperator(
     gsl::span<const DML_BINDING_DESC> inputBindings,
     gsl::span<const DML_BINDING_DESC> outputBindings)
 {
+    BfxSubmitIfFull();
+    ++m_bfxOpsInCurrentCommandList;
     DML_BINDING_PROPERTIES execBindingProps = op->GetBindingProperties();
 
     const uint32_t numDescriptors = execBindingProps.RequiredDescriptorCount;
@@ -164,6 +170,7 @@ void DmlCommandRecorder::ExecuteOperator(
     SetDescriptorHeap(descriptorRange.heap);
     m_recorder->RecordDispatch(m_currentCommandList.Get(), op, bindingTable.Get());
     m_operationsRecordedInCurrentCommandList = true;
+    BfxSubmitStats::OpRecorded();
 
     // Barrier all outputs.
     #pragma warning(push)
@@ -180,14 +187,19 @@ void DmlCommandRecorder::CopyBufferRegion(
     uint64_t srcOffset,
     uint64_t byteCount)
 {
+    BfxSubmitIfFull();
+    ++m_bfxOpsInCurrentCommandList;
     m_currentCommandList->CopyBufferRegion(dstBuffer, dstOffset, srcBuffer, srcOffset, byteCount);
     m_operationsRecordedInCurrentCommandList = true;
+    BfxSubmitStats::OpRecorded();
 }
 
 void DmlCommandRecorder::FillBufferWithPattern(
     ID3D12Resource* dstBuffer,
     gsl::span<const std::byte> value /* Data type agnostic value, treated as raw bits */)
 {
+    BfxSubmitIfFull();
+    ++m_bfxOpsInCurrentCommandList;
     // The fill pattern for ClearUnorderedAccessViewUint is 16 bytes.
     union
     {
@@ -236,6 +248,7 @@ void DmlCommandRecorder::FillBufferWithPattern(
         0,
         nullptr);
     m_operationsRecordedInCurrentCommandList = true;
+    BfxSubmitStats::OpRecorded();
 
     // Barrier all outputs.
     #pragma warning(push)
@@ -251,6 +264,16 @@ void DmlCommandRecorder::ExecuteCommandList(
     _Out_ uint64_t* completionValue
     )
 {
+    // BFX: the work recorded so far goes out on its own first: TDR times each submission, and the two together
+    // can run past it when neither does alone
+    if (m_operationsRecordedInCurrentCommandList)
+    {
+        auto heap = m_currentDescriptorHeap;
+        CloseAndExecute();
+        Open();
+        SetDescriptorHeap(heap);
+    }
+
     if (!m_operationsRecordedInCurrentCommandList)
     {
         // The caller can re-use relevant resources after the next set of work to be
@@ -259,8 +282,14 @@ void DmlCommandRecorder::ExecuteCommandList(
         gpuEvent.fence.CopyTo(fence);
         *completionValue = gpuEvent.fenceValue;
 
+        const auto bfxStart = std::chrono::steady_clock::now();
         m_queue->ExecuteCommandLists(
         gsl::span<ID3D12CommandList*>(reinterpret_cast<ID3D12CommandList**>(&commandList), 1));
+        if (BfxSubmitStats::Enabled())
+        {
+            m_queue->GetCurrentCompletionEvent().WaitForSignal(false);
+            BfxSubmitStats::Submitted(0, 1, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - bfxStart).count());
+        }
 
         // The fence value at which the current command allocator may be re-used will now be higher
         m_commandAllocatorRing.UpdateCurrentAllocatorCompletionEvent(m_queue->GetNextCompletionEvent());
@@ -290,8 +319,11 @@ void DmlCommandRecorder::ExecuteCommandList(
 
 ComPtr<ID3D12GraphicsCommandList> DmlCommandRecorder::GetCommandList()
 {
+    BfxSubmitIfFull();
+    ++m_bfxOpsInCurrentCommandList;
     // Assume operations are added by the caller after this returns
     m_operationsRecordedInCurrentCommandList = true;
+    BfxSubmitStats::OpRecorded();
     return m_currentCommandList;
 }
 
@@ -356,9 +388,18 @@ void DmlCommandRecorder::CloseAndExecute(_In_opt_ ID3D12GraphicsCommandList* com
 
     if (commandListsToExecuteCount > 0)
     {
+        const auto bfxStart = std::chrono::steady_clock::now();
         m_queue->ExecuteCommandLists(
                 gsl::span<ID3D12CommandList*>(reinterpret_cast<ID3D12CommandList**>(commandListsToExecute), commandListsToExecuteCount));
+        if (BfxSubmitStats::Enabled())
+        {
+            m_queue->GetCurrentCompletionEvent().WaitForSignal(false);
+            BfxSubmitStats::Submitted(m_operationsRecordedInCurrentCommandList ? BfxSubmitStats::g_opsInList : 0, commandList ? 1 : 0,
+                                      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - bfxStart).count());
+        }
     }
+    BfxSubmitStats::g_opsInList = 0;
+    m_bfxOpsInCurrentCommandList = 0;
     
     m_cachedCommandList = m_currentCommandList;
     m_currentCommandList = nullptr;
@@ -370,6 +411,16 @@ void DmlCommandRecorder::CloseAndExecute(_In_opt_ ID3D12GraphicsCommandList* com
     // Fail early if something horrifying happens
     ORT_THROW_IF_FAILED(m_dmlDevice->GetDeviceRemovedReason());
     ORT_THROW_IF_FAILED(m_d3dDevice->GetDeviceRemovedReason());
+}
+
+void DmlCommandRecorder::BfxSubmitIfFull()
+{
+    const uint32_t maxOps = BfxSubmitStats::MaxOpsPerSubmission();
+    if (maxOps == 0 || m_bfxOpsInCurrentCommandList < maxOps || !m_operationsRecordedInCurrentCommandList) { return; }
+    auto heap = m_currentDescriptorHeap;
+    CloseAndExecute();
+    Open();
+    SetDescriptorHeap(heap);
 }
 
 void DmlCommandRecorder::SetDescriptorHeap(ID3D12DescriptorHeap* descriptorHeap)

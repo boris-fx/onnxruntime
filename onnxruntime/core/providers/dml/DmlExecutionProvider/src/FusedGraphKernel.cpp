@@ -5,6 +5,7 @@
 
 #include "MLOperatorAuthorImpl.h"
 #include "FusedGraphKernel.h"
+#include "BfxSubmitStats.h"
 #include "DmlGraphFusionHelper.h"
 
 using namespace Windows::AI::MachineLearning::Adapter;
@@ -101,6 +102,7 @@ namespace Dml
 
         onnxruntime::Status Compute(onnxruntime::OpKernelContext* kernelContext) const override
         {
+            if (BfxSubmitStats::Enabled()) { BfxSubmitStats::KernelRan(Node().Name() + " (fused)"); }
             // Only re-use the cached command list if its prior execution is complete on the GPU.
             // This requirement can be avoided by mantaining ring buffers.
             if (m_reusedCommandLists.empty())
