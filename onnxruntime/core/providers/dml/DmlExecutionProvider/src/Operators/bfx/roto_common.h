@@ -127,6 +127,45 @@ inline bool segCull(SegCullUse use, uint32_t Smax)
     return Smax >= minS;
 }
 
+// roto_OccGradAll's GRID WIDTH. The grid is (blocksX, E) and each block strides over the runs of
+// points, so any width is the same result; what it moves is how many thread groups are launched.
+// Launching is not free - measured on a GTX 1060 about 0.4 ns per thread, and at the old fixed
+// width of 64 a 720-entry batch launched 46,000 groups (11.8M threads) a call, most of them with
+// every chunk culled: 3.6 s of a 39 s fit. A couple of thousand groups keep any GPU busy, so the
+// width is whatever gives about that many: 12 objects x 60 frames 27.1 s at 8, 26.8 s at 2-4,
+// 27.2 s at 1 (30.4 s at 64); 2 objects x 40 frames 35.3-35.5 s at 4-16, 37.5 s at 1 (37.0 s at 64).
+// BFX_ROTO_DML_BLOCKS_X=<n> forces a width, for measuring on another card.
+constexpr uint32_t kGradTargetGroups = 2048;
+
+inline uint32_t gradBlocksX(uint32_t E, uint32_t runs, uint32_t maxBlocksX)
+{
+    static const int forced = [] {
+        char b[16] = {};
+        const DWORD n = GetEnvironmentVariableA("BFX_ROTO_DML_BLOCKS_X", b, sizeof(b));
+        return (n > 0 && n < sizeof(b)) ? std::max(1, atoi(b)) : 0;
+    }();
+    const uint32_t want = forced > 0 ? static_cast<uint32_t>(forced)
+                                     : (kGradTargetGroups + E - 1) / std::max(E, 1u);
+    return std::max(1u, std::min(std::min(want, maxBlocksX), std::max(runs, 1u)));
+}
+
+// The shaders' segCull constant: 0 = the brute scan, 1 = the culled scan, + 2 = with the
+// nearest-distance bound in its per-warp walk (roto_culled_scan.h). BFX_ROTO_NO_NEAR_BOUND=1 leaves
+// the bound out - the same result, for an A/B (the ml_sdk CUDA / Metal kernels' switch).
+//
+// The bound is for the GRADIENT. Its radius is 88.75 / sharpness, so there is a lot to drop; the
+// union's is 24 / sharpness, and there the extra pass and barrier cost a little more than they
+// save (GTX 1060: union phase 11.0 -> 11.2 s on 12 objects, 13.2 -> 13.4 s on long curves).
+inline int scanFlags(bool culled, bool gradient)
+{
+    static const bool noBound = [] {
+        char b[8] = {};
+        const DWORD n = GetEnvironmentVariableA("BFX_ROTO_NO_NEAR_BOUND", b, sizeof(b));
+        return n > 0 && n < sizeof(b) && b[0] == '1';
+    }();
+    return culled ? (1 | ((gradient && !noBound) ? 2 : 0)) : 0;
+}
+
 struct AllShapes { uint32_t Q, P, E, Smax; };
 
 // the checks both ops share: curves (E,Smax,2), points (Q,P,2), ent (E,2), ent_box (E,4),

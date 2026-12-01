@@ -53,6 +53,7 @@ groupshared uint  rcBase;
 groupshared uint  rcWarpD[ROTO_CULL_WARPS * (ROTO_CULL_CAP / 32)];   // per warp, over the list
 groupshared uint  rcWarpP[ROTO_CULL_WARPS * (ROTO_CULL_CAP / 32)];
 groupshared uint  rcWarpBase[ROTO_CULL_WARPS];
+groupshared uint  rcWarpDc[ROTO_CULL_WARPS];                    // nearest-distance bound: min dc^2, as bits
 
 // boxes are x0,y0,x1,y1
 float4 roto_seg_box(float ax, float ay, float bx, float by)
@@ -90,23 +91,25 @@ float4 roto_load_seg_box(uint curveF, int s, int S)
                         curves[curveF + (uint)s1 * 2u], curves[curveF + (uint)s1 * 2u + 1u]);
 }
 
-// The bboxes the culled scan tests against: this thread's warp's active points (wb) and the whole
-// group's (gb). Once per set of points - a group's points do not change from entry to entry.
-// nActive: how many of the group's threads hold a real point (they are the first nActive).
+// The bboxes the culled scan tests against: this thread's warp's points (wb) and the whole
+// group's (gb) - of the threads that pass `live`, which is what lets a caller leave out points it
+// already knows take no part. Both come out empty (x0 > x1) where there is no such point.
 // EVERY THREAD OF THE GROUP MUST CALL IT - it has barriers.
-void roto_cull_boxes(uint tid, float px, float py, uint nActive, out float4 wb, out float4 gb)
+void roto_cull_boxes(uint tid, float px, float py, bool live, out float4 wb, out float4 gb)
 {
-    rcTileX[tid] = px;
+    // a point that is not live is staged as FLT_MAX in x, which no query coordinate is
+    rcTileX[tid] = live ? px : ROTO_FLT_MAX;
     rcTileY[tid] = py;
     GroupMemoryBarrierWithGroupSync();
 
     const uint wp = tid >> 5;
     wb = float4(ROTO_FLT_MAX, ROTO_FLT_MAX, -ROTO_FLT_MAX, -ROTO_FLT_MAX);
-    const uint jEnd = min(wp * 32u + 32u, nActive);
-    for (uint j = wp * 32u; j < jEnd; j++) {
+    for (uint j = wp * 32u; j < wp * 32u + 32u; j++) {
         const float x = rcTileX[j];
         const float y = rcTileY[j];
-        wb.x = min(wb.x, x); wb.y = min(wb.y, y); wb.z = max(wb.z, x); wb.w = max(wb.w, y);
+        if (x != ROTO_FLT_MAX) {
+            wb.x = min(wb.x, x); wb.y = min(wb.y, y); wb.z = max(wb.z, x); wb.w = max(wb.w, y);
+        }
     }
     if ((tid & 31u) == 0u) { rcWarpBox[wp] = wb; }
     GroupMemoryBarrierWithGroupSync();
@@ -181,7 +184,7 @@ void roto_brute_scan(uint curveF, int S, float px, float py, bool active, uint t
 // wb, gb: roto_cull_boxes' for these points. EVERY THREAD OF THE GROUP MUST CALL IT - it is full
 // of barriers - inactive ones included. Every branch around a barrier is on a group-wide value.
 void roto_culled_scan(uint curveF, int S, float px, float py, bool active, float R,
-                      float4 wb, float4 gb, uint tid,
+                      float4 wb, float4 gb, uint tid, bool nearBound,
                       out float bestD2, out int bestIdx, out int crossings)
 {
     const uint lane = tid & 31u;
@@ -270,7 +273,7 @@ void roto_culled_scan(uint curveF, int S, float px, float py, bool active, float
         rcWarpD[z] = 0u;
         rcWarpP[z] = 0u;
     }
-    if (tid < (uint)ROTO_CULL_WARPS) { rcWarpBase[tid] = 0u; }
+    if (tid < (uint)ROTO_CULL_WARPS) { rcWarpBase[tid] = 0u; rcWarpDc[tid] = 0x7F7FFFFFu; }
     GroupMemoryBarrierWithGroupSync();
     const uint groupBase = rcBase;
     const uint n = rcListLen;   // group-uniform
@@ -282,11 +285,56 @@ void roto_culled_scan(uint curveF, int S, float px, float py, bool active, float
         // ---- per warp: re-filter against THIS warp's bbox ----
         // thread (wp, lane) classifies list entries lane, lane + 32, ...; entry e's verdict is bit
         // (e & 31) = lane of the warp's word e >> 5
+        //
+        // THE NEAREST-DISTANCE BOUND (first in the Metal port, roto.metal; roto_culled_scan_cu.h has
+        // the same). R is where the term saturates - 88.75 px for the gradient at sharpness 1 - so
+        // "within R of the warp's box" is most of a small shape. But a segment can only be some
+        // point's NEAREST if no other is closer: take the listed candidate closest to the box's
+        // centre, at distance dc. Every point of the box is within dc + (half the box's diagonal)
+        // of it, so a segment whose bbox is farther than U = dc + halfdiag + 1 from the box is at
+        // least 1 px farther from every one of its points - never the minimum, never a tie.
+        // Distance candidates are taken within min(R + 1, U). A point whose nearest is beyond R is
+        // still saturated; parity candidates are untouched. It costs one more pass over the list
+        // and one more barrier: the warp's minimum goes through groupshared (as bits - a
+        // non-negative float orders as its bit pattern).
+        float mD = m;
+        if (nearBound) {                                   // group-uniform
+            if (wb.x <= wb.z) {
+                const float ccx = 0.5f * (wb.x + wb.z);
+                const float ccy = 0.5f * (wb.y + wb.w);
+                float dc2 = ROTO_FLT_MAX;
+                for (uint e = lane; e < n; e += 32u) {
+                    const uint v = rcList[e];
+                    if (((v >> 16) & 1u) != 0u) {
+                        const int s = (int)(v & 0xffffu);
+                        const int s1 = (s + 1 == S) ? 0 : s + 1;
+                        const float ax = curves[curveF + (uint)s * 2u];
+                        const float ay = curves[curveF + (uint)s * 2u + 1u];
+                        const float ex = curves[curveF + (uint)s1 * 2u] - ax;
+                        const float ey = curves[curveF + (uint)s1 * 2u + 1u] - ay;
+                        const float len2 = max(ex * ex + ey * ey, ROTO_SEG_LEN2_MIN);
+                        const float t = clamp(((ccx - ax) * ex + (ccy - ay) * ey) / len2, 0.0f, 1.0f);
+                        const float dx = ccx - (ax + t * ex);
+                        const float dy = ccy - (ay + t * ey);
+                        dc2 = min(dc2, dx * dx + dy * dy);
+                    }
+                }
+                if (dc2 < ROTO_FLT_MAX) { InterlockedMin(rcWarpDc[wp], asuint(dc2)); }
+            }
+            GroupMemoryBarrierWithGroupSync();
+            const float dcMin2 = asfloat(rcWarpDc[wp]);
+            if (dcMin2 < ROTO_FLT_MAX) {
+                const float hx = 0.5f * (wb.z - wb.x);
+                const float hy = 0.5f * (wb.w - wb.y);
+                mD = min(m, sqrt(dcMin2) + sqrt(hx * hx + hy * hy) + 1.0f);
+            }
+        }
+
         uint warpBaseLocal = 0u;
         for (uint e = lane; e < n; e += 32u) {
             const uint v = rcList[e];
             const float4 sb = roto_load_seg_box(curveF, (int)(v & 0xffffu), S);
-            const bool d = ((v >> 16) & 1u) != 0u && roto_dist_cand(sb, m, wb);
+            const bool d = ((v >> 16) & 1u) != 0u && roto_dist_cand(sb, mD, wb);
             const int pc = ((v >> 17) & 1u) != 0u ? roto_par_class(sb, wb, left) : 0;
             warpBaseLocal += pc == 1 ? 1u : 0u;
             const uint w = wp * (uint)(ROTO_CULL_CAP / 32) + (e >> 5);

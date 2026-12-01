@@ -24,6 +24,10 @@
 // tested for distance. With segCull 0, or a sharpness that is not a positive number (no R), it
 // scans brute - the same result either way.
 //
+// POINT-LEVEL REACH on top of the group cull (roto_all_shader_util.h): of a run an entry does reach,
+// only the points within its reach take part, and the culled scan's boxes are cut down to it. Not
+// in the CUDA / Metal kernels (2026-11-30); exact, and would serve there too.
+//
 // IN PLACE: the host binds log1m_out to log1m_in's own buffer. Then u0 and u8 are the same
 // resource; each thread reads and writes its own element only, so the alias is harmless, and a
 // run no entry reaches is not written at all.
@@ -43,6 +47,13 @@ RWStructuredBuffer<float>  log1mOut     : register(u8); // (Q,P)
 #include "roto_all_shader_util.h"
 #include "roto_culled_scan.h"
 
+// THE GROUP CULL IS DONE ONCE PER GROUP, NOT ONCE PER THREAD. The test is the same for every
+// thread of a group, and written the plain way all 256 of them load every entry's box: measured
+// (GTX 1060, 12 objects) that alone was a quarter of the union. So thread t tests the row's entry
+// t and leaves the verdict here; the entry loop then reads a groupshared word per entry. Entries
+// past the first 256 of a row are tested the plain way.
+groupshared uint ufaReach[ROTO_UFA_BLOCK];
+
 [numthreads(ROTO_UFA_BLOCK, 1, 1)]
 void roto_union_forward_all(
     uint3 gid  : SV_GroupID,
@@ -55,9 +66,6 @@ void roto_union_forward_all(
     const uint o = q * (uint)P + p;
 
     const uint tid = gtid.x;
-    // the group's real points are its first nActive threads
-    const uint base = gid.x * ROTO_UFA_BLOCK;
-    const uint nActive = min((uint)P - min((uint)P, base), (uint)ROTO_UFA_BLOCK);
 
     const float sharpness = sharpnessBuf[0];
     // the union's saturation radius - past it the term is exactly the saturated value
@@ -65,6 +73,9 @@ void roto_union_forward_all(
     const bool cull = segCull != 0 && sharpness > 0.0f;           // group-uniform
     float4 wb = float4(0.0f, 0.0f, 0.0f, 0.0f);
     float4 pb = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    // POINT-LEVEL REACH (roto_all_shader_util.h): same switch, same margin, as the group cull
+    const bool reach = cullGroups != 0 && sharpness > 0.0f;
+    const float reachM = roto_reach_margin(sharpness, ROTO_SAT_K);
 
     const uint G = ((uint)P + (ROTO_GROUP_POINTS - 1u)) / ROTO_GROUP_POINTS;
     float4 gb = float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -79,11 +90,24 @@ void roto_union_forward_all(
     float py = 0.0f;
     float acc = 0.0f;
 
-    for (int i = i0; i < i1; i++) {
-        const uint e = (uint)rowEnt[(uint)Q + 1u + (uint)i];
+    // GROUP CULL: out of an entry's reach its term is exactly + 0
+    if (cullGroups != 0) {
+        uint r = 0u;
+        if ((int)tid < i1 - i0) {
+            const uint et = (uint)rowEnt[(uint)Q + 1u + (uint)i0 + tid];
+            r = roto_box_out_of_reach(entBox[et], gb, sharpness, ROTO_SAT_K) ? 0u : 1u;
+        }
+        ufaReach[tid] = r;
+        GroupMemoryBarrierWithGroupSync();
+    }
 
-        // GROUP CULL: out of this entry's reach its term is exactly + 0
-        if (cullGroups != 0 && roto_box_out_of_reach(entBox[e], gb, sharpness, ROTO_SAT_K)) {
+    for (int i = i0; i < i1; i++) {
+        const int k = i - i0;
+        if (cullGroups != 0 && k < ROTO_UFA_BLOCK && ufaReach[k] == 0u) { continue; }
+
+        const uint e = (uint)rowEnt[(uint)Q + 1u + (uint)i];
+        const float4 ob = entBox[e];
+        if (cullGroups != 0 && k >= ROTO_UFA_BLOCK && roto_box_out_of_reach(ob, gb, sharpness, ROTO_SAT_K)) {
             continue;
         }
 
@@ -95,7 +119,21 @@ void roto_union_forward_all(
                 acc = log1mIn[o];
             }
             // the points' bboxes, once: they are the same for every entry of this run
-            if (cull) { roto_cull_boxes(tid, px, py, nActive, wb, pb); }
+            if (cull) { roto_cull_boxes(tid, px, py, active, wb, pb); }
+        }
+
+        // the points of this run the entry reaches at all, and their boxes: the run's, cut down
+        // to the entry's reach. No such point in the whole run - nothing to do (group-uniform).
+        bool live = active;
+        float4 wbE = wb;
+        float4 pbE = pb;
+        if (reach) {
+            live = active && roto_point_in_reach(px, py, ob, reachM);
+            if (cull) {
+                pbE = roto_clip_to_reach(pb, ob, reachM);
+                if (roto_box_empty(pbE)) { continue; }
+                wbE = roto_clip_to_reach(wb, ob, reachM);
+            }
         }
 
         const uint curveF = e * (uint)Smax * 2u;
@@ -105,12 +143,12 @@ void roto_union_forward_all(
         int bestIdx;
         int crossings;
         if (cull) {
-            roto_culled_scan(curveF, S, px, py, active, R, wb, pb, tid, bestD2, bestIdx, crossings);
+            roto_culled_scan(curveF, S, px, py, live, R, wbE, pbE, tid, (segCull & 2) != 0, bestD2, bestIdx, crossings);
         } else {
-            roto_brute_scan(curveF, S, px, py, active, tid, bestD2, bestIdx, crossings);
+            roto_brute_scan(curveF, S, px, py, live, tid, bestD2, bestIdx, crossings);
         }
 
-        if (active) {
+        if (live) {
             // exactly the per-object shader's tail, added in entry order
             // past R the term has saturated: dist = R gives exactly the saturated value, and the
             // culled scan only knows the nearest segment within R

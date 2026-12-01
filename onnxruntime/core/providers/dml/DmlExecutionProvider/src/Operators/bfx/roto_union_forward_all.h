@@ -115,7 +115,7 @@ public:
             static_cast<int>(d.P),
             inPlace ? 1 : 0,
             roto::cullGroups() ? 1 : 0,
-            roto::segCull(roto::SegCullUse::Union, d.Smax) ? 1 : 0};
+            roto::scanFlags(roto::segCull(roto::SegCullUse::Union, d.Smax), false)};
 
         m_shader->run(
             commandList,

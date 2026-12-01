@@ -123,15 +123,14 @@ public:
         const uint32_t slots = Smax * 2;
         const uint32_t rowStride = slots + 1;      // + this block's own-loss partial
 
-        // blocksX is CAPPED - see roto_occ_grad_hlsl.h - and capped again by what the partials
-        // temporary may cost: E is objects x frames here. Each block grid-strides over P, so any
-        // width >= 1 is the same result. At least 1 even when P is 0, so that the shader still
+        // blocksX is chosen for a target number of thread groups - see roto::gradBlocksX - and
+        // capped by what the partials temporary may cost: E is objects x frames here. Each block
+        // grid-strides over P, so any width >= 1 is the same result. At least 1 even when P is 0, so that the shader still
         // writes its zeroed rows and the reduce produces the zeros that ARE the answer there.
         uint32_t blocksX = 0;
         if (E != 0 && Smax != 0)
         {
-            blocksX = std::max(1u, std::min<uint32_t>(roto::gridFor(P, ROTO_OGA_BLOCK),
-                                                      ROTO_OGA_MAX_BLOCKS_X));
+            blocksX = roto::gradBlocksX(E, roto::gridFor(P, ROTO_OGA_BLOCK), ROTO_OGA_MAX_BLOCKS_X);
             const uint64_t perBlock = static_cast<uint64_t>(E) * rowStride;
             const uint64_t fit = ROTO_OGA_MAX_PARTIAL_FLOATS / std::max<uint64_t>(perBlock, 1ull);
             blocksX = static_cast<uint32_t>(std::max<uint64_t>(1ull, std::min<uint64_t>(blocksX, fit)));
@@ -166,7 +165,7 @@ public:
                 static_cast<int>(blocksX),
                 useSlab,
                 roto::cullGroups() ? 1 : 0,
-                segCull ? 1 : 0};
+                roto::scanFlags(segCull, true)};
 
             (segCull ? m_shader : m_shaderBrute)->run(
                 commandList,

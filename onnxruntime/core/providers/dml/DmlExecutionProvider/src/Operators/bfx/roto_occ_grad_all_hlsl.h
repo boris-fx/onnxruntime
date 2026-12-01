@@ -14,9 +14,9 @@
 // which is what makes the group cull a per-chunk, group-uniform test.
 #define ROTO_OGA_BLOCK 256
 
-// The grid width cap - see ROTO_OG_MAX_BLOCKS_X. The C++ lowers it further when the partials
-// temporary (blocksX * E * (Smax*2 + 1) floats) would pass ROTO_OGA_MAX_PARTIAL_FLOATS: E is
-// objects x frames here, not one object's frames.
+// The grid width's ceiling - see ROTO_OG_MAX_BLOCKS_X. The width itself is chosen per call for a
+// target number of thread groups (roto_common.h gradBlocksX), and lowered further when the
+// partials temporary (blocksX * E * (Smax*2 + 1) floats) would pass ROTO_OGA_MAX_PARTIAL_FLOATS.
 #define ROTO_OGA_MAX_BLOCKS_X 64
 #define ROTO_OGA_MAX_PARTIAL_FLOATS (16u * 1024u * 1024u)
 
@@ -50,7 +50,7 @@ cbuffer Constants
     int blocksX;     // grid width actually dispatched; the p-stride is blocksX * ROTO_OGA_BLOCK
     int useSlab;     // 1 = aggregate in groupshared, 0 = CAS into this block's own partial row
     int cullGroups;  // 1 = ext mode tests ent_box against grp_box (0 with BFX_ROTO_NO_GROUP_CULL=1)
-    int segCull;     // 1 = the culled scan (roto_culled_scan.h; the culled variant only), 0 = brute
+    int segCull;     // 1 = the culled scan (roto_culled_scan.h; the culled variant only), 0 = brute; + 2 = with the nearest-distance bound
 };
 
 #ifdef __cplusplus

@@ -17,6 +17,9 @@
 //   * THE SCAN IS CULLED (roto_culled_scan.h, the port of roto_culled_scan_cu.h). R is the
 //     GRADIENT's radius, 88.75 / sharpness: past it occ is exactly 0 or exactly 1 in float32, so
 //     the gradient is exactly 0 and only the parity matters.
+//   * POINT-LEVEL CULLS, ext mode only, on top of the group cull (see the shader body): a point out
+//     of the entry's reach, or with dL/dU exactly 0, takes no part in the scan or the scatter.
+//     Neither is in the CUDA / Metal kernels (2026-11-30); both are exact and would serve there.
 //
 // TWO VARIANTS ARE COMPILED FROM THIS FILE (GenerateShaders.bat): with the culled scan
 // (ROTO_OGA_SEG_CULL=1, the default) and without (=0, "_brute"). Not a runtime switch alone,
@@ -101,6 +104,33 @@ void roto_occ_grad_all(
     const uint rowStride = slots + 1u;         // + the block's own-loss partial
     const uint rowBase = (gid.x * (uint)E + f) * rowStride;   // this block's private row
 
+    const uint qRow = (uint)entF.x;            // row of the (Q,P) stacks this entry reads
+    const float sharpness = sharpnessBuf[0];
+    const uint curveF = f * (uint)Smax * 2u;
+
+    // GROUP CULL, ext mode only (own_loss counts every point) - see roto_all_shader_util.h
+    const bool cullOn = (ext != 0) && (cullGroups != 0);
+    const uint G = ((uint)P + (ROTO_GROUP_POINTS - 1u)) / ROTO_GROUP_POINTS;
+    float4 objBox = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (cullOn) { objBox = entBox[f]; }
+    // POINT-LEVEL CULLS, ext mode only, under the group cull's switch:
+    //   * reach (roto_all_shader_util.h) - a point out of the entry's reach has gradient exactly 0;
+    //   * dL/dU == 0 - the point's gradient is dldu * (a finite factor), so exactly 0 too. That is
+    //     every point the fit weight masks out, and every point where the union is exactly 0 and
+    //     so is the target: all the empty background more than 24 / sharpness from any shape.
+    const bool reach = cullOn && sharpness > 0.0f;
+    const float reachM = roto_reach_margin(sharpness, ROTO_SAT_K_GRAD);
+
+    // SEGMENT CULL - group-uniform. A sharpness that is not a positive number has no R.
+    const float R = ROTO_SAT_K_GRAD / sharpness;
+#if ROTO_OGA_SEG_CULL
+    const bool cull = segCull != 0 && sharpness > 0.0f;
+#else
+    const bool cull = false;      // the brute variant: everything under `cull` compiles away
+#endif
+
+    const uint pStride = (uint)blocksX * ROTO_OGA_BLOCK;
+
     // ---- zero this block's accumulator ------------------------------------------------------
     // Either the slab or, when S is too large for it, the block's own partial row directly. The
     // row is private to this block, so even the no-slab path never contends across the grid.
@@ -113,30 +143,11 @@ void roto_occ_grad_all(
     }
     GroupMemoryBarrierWithGroupSync();
 
-    const uint qRow = (uint)entF.x;            // row of the (Q,P) stacks this entry reads
-    const float sharpness = sharpnessBuf[0];
-    const uint curveF = f * (uint)Smax * 2u;
-
-    // GROUP CULL, ext mode only (own_loss counts every point) - see roto_all_shader_util.h
-    const bool cullOn = (ext != 0) && (cullGroups != 0);
-    const uint G = ((uint)P + (ROTO_GROUP_POINTS - 1u)) / ROTO_GROUP_POINTS;
-    float4 objBox = float4(0.0f, 0.0f, 0.0f, 0.0f);
-    if (cullOn) { objBox = entBox[f]; }
-
-    // SEGMENT CULL - group-uniform. A sharpness that is not a positive number has no R.
-    const float R = ROTO_SAT_K_GRAD / sharpness;
-#if ROTO_OGA_SEG_CULL
-    const bool cull = segCull != 0 && sharpness > 0.0f;
-#else
-    const bool cull = false;      // the brute variant: everything under `cull` compiles away
-#endif
-
     float lossAcc = 0.0f;
 
     // ---- grid-stride over the query points ---------------------------------------------------
     // pBase depends only on gid.x, S, P and blocksX, never on gtid, so the trip count is uniform
     // across the group and the barriers inside are reached by every thread.
-    const uint pStride = (uint)blocksX * ROTO_OGA_BLOCK;
     for (uint pBase = gid.x * ROTO_OGA_BLOCK; pBase < (uint)P; pBase += pStride) {
 
         // This chunk IS one run of grp_box (pBase is a multiple of 256). Out of the entry's reach
@@ -161,19 +172,24 @@ void roto_occ_grad_all(
             py = ptsAll[oq * 2u + 1u];
         }
 
+        // the points of this chunk that can have a gradient at all
+        bool live = active;
+        if (reach) { live = live && roto_point_in_reach(px, py, objBox, reachM); }
+        if (cullOn && live) { live = dlduAll[oq] != 0.0f; }
+
         // ---- the scan: nearest segment and inside/outside, fused ----
         float bestD2;
         int bestIdx;
         int crossings;
         if (cull) {
-            // this chunk's real points are its first nActive threads
-            const uint nActive = (S > 0) ? min((uint)P - pBase, (uint)ROTO_OGA_BLOCK) : 0u;
             float4 wb;
             float4 pb;
-            roto_cull_boxes(gtid.x, px, py, nActive, wb, pb);
-            roto_culled_scan(curveF, S, px, py, active, R, wb, pb, gtid.x, bestD2, bestIdx, crossings);
+            roto_cull_boxes(gtid.x, px, py, live, wb, pb);
+            // no live point in the whole chunk (group-uniform): nothing to scan, nothing to emit
+            if (roto_box_empty(pb)) { continue; }
+            roto_culled_scan(curveF, S, px, py, live, R, wb, pb, gtid.x, (segCull & 2) != 0, bestD2, bestIdx, crossings);
         } else {
-            roto_brute_scan(curveF, S, px, py, active, gtid.x, bestD2, bestIdx, crossings);
+            roto_brute_scan(curveF, S, px, py, live, gtid.x, bestD2, bestIdx, crossings);
         }
 
         // saturated: no segment within R. The brute scan always has a nearest one, so this only
@@ -186,7 +202,7 @@ void roto_occ_grad_all(
         float4 dp = float4(0.0f, 0.0f, 0.0f, 0.0f);   // dp0x, dp0y, dp1x, dp1y
         bool emit = false;
 
-        if (active && saturated) {
+        if (live && saturated) {
             // No gradient: occ * (1 - occ) is exactly 0 here. The own term's VALUE still counts
             // the point, at the saturated occupancy - exactly 0 outside, exactly 1 inside.
             if (ext == 0) {
@@ -199,7 +215,7 @@ void roto_occ_grad_all(
                 const float resid = occ - (float)ownV;
                 lossAcc += ow * resid * resid;
             }
-        } else if (active) {
+        } else if (live) {
             // Re-read the winning segment rather than carrying it out of the scan. Four floats out
             // of cache, and it keeps this block textually identical to the gathered formulation in
             // refine_graph.occupancy - which is the thing it was verified against.
@@ -279,7 +295,10 @@ void roto_occ_grad_all(
             dp.y = (1.0f - tc) * dprojy - dwy - dsegy;
             dp.z = tc * dprojx + dsegx;
             dp.w = tc * dprojy + dsegy;
-            emit = true;
+            // A point whose four contributions are all exactly zero has nothing to add - and there
+            // are many: a saturated point's dOcc underflows to a true 0. Adding them would still
+            // cost each a turn in the aggregation below.
+            emit = dp.x != 0.0f || dp.y != 0.0f || dp.z != 0.0f || dp.w != 0.0f;
         }
 
         // ---- level 1: wave aggregation --------------------------------------------------------
@@ -357,6 +376,11 @@ void roto_occ_grad_all(
     // it has no second pass to apply it in; this does, so the scale happens once at the end in the
     // reduce - which is _own_term's own sum-then-scale order, and therefore very slightly closer
     // to the reference than the CUDA kernel is.
+    if (ext != 0) {
+        // no own term in ext mode: the partial is the zero it would have summed to
+        if (gtid.x == 0) { partials.Store((rowBase + slots) * 4u, 0u); }
+        return;
+    }
     GroupMemoryBarrierWithGroupSync();
     red[gtid.x] = lossAcc;
     GroupMemoryBarrierWithGroupSync();

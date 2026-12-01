@@ -19,7 +19,7 @@ cbuffer Constants
     int P;           // query points per row
     int inPlace;     // 1 = log1m_out IS log1m_in's buffer: what no entry reaches is not written
     int cullGroups;  // 1 = test ent_box against grp_box (0 with BFX_ROTO_NO_GROUP_CULL=1)
-    int segCull;     // 1 = the culled scan (roto_culled_scan.h), 0 = the brute one
+    int segCull;     // 1 = the culled scan (roto_culled_scan.h), 0 = the brute one; + 2 = with the nearest-distance bound
 };
 
 #ifdef __cplusplus
