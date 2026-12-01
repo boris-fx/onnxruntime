@@ -25,6 +25,8 @@
 #include "bfx/rle_decode.h"
 #include "bfx/roto_union_forward.h"
 #include "bfx/roto_occ_grad.h"
+#include "bfx/roto_union_forward_all.h"
+#include "bfx/roto_occ_grad_all.h"
 #include "bfx/mha_flash.h"
 #include "bfx/mha_chunked.h"
 #include "bfx/mha_tuned.h"
@@ -1410,6 +1412,8 @@ void RegisterDmlOperators(IMLOperatorRegistry* registry)
 
     bfx_ops::register_operator_kernel2<bfx_ops::roto_union_forward>(registry);
     bfx_ops::register_operator_kernel2<bfx_ops::roto_occ_grad>(registry);
+    bfx_ops::register_operator_kernel2<bfx_ops::roto_union_forward_all>(registry);
+    bfx_ops::register_operator_kernel2<bfx_ops::roto_occ_grad_all>(registry);
 
     bfx_ops::mha_flash::registerRelPos(registry);
 }

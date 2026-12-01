@@ -6,7 +6,10 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <algorithm>
+#include <cstdlib>
 #include <utility>
+#include <vector>
 
 namespace bfx_ops {
 namespace roto {
@@ -72,6 +75,94 @@ inline void checkDispatchGrid(uint32_t x, uint32_t y, const char* what)
         x <= kMaxThreadGroupsPerDimension && y <= kMaxThreadGroupsPerDimension,
         "roto: dispatch grid exceeds the D3D12 limit of 65535 thread groups per dimension");
     (void)what;
+}
+
+// ---- the ALL-OBJECTS ops (roto_UnionForwardAll / roto_OccGradAll) ---------------------------
+
+// one run of query points per grp_box entry - ROTO_GROUP_POINTS in roto_all_shader_util.h
+constexpr uint32_t kGroupPoints = 256;
+
+// BFX_ROTO_NO_GROUP_CULL=1 tells the shaders not to read grp_box / ent_box: every entry is scanned
+// for every run. Same switch, same meaning, as cullGroups() in the ml_sdk repo's
+// src/Backend/ort/customops/roto_all_objects_ort.hpp - an A/B, the results are identical.
+inline bool cullGroups()
+{
+    static const bool on = [] {
+        char v[8] = {};
+        const DWORD n = GetEnvironmentVariableA("BFX_ROTO_NO_GROUP_CULL", v, sizeof(v));
+        return !(n > 0 && n < sizeof(v) && v[0] == '1');
+    }();
+    return on;
+}
+
+// THE SEGMENT CULL (roto_culled_scan.h): whether a call whose longest curve has Smax samples gets
+// the culled nearest-segment scan instead of the brute one. The culled scan is exact, so this only
+// moves time. It costs a dozen group barriers per (entry, run of points) where the brute one costs
+// two, so there is a curve length below which it does not pay - and where that is depends on how
+// much the group cull has already thrown away. Measured on a GTX 1060 (Rotoscoping plugin suite):
+//   union          always pays, even at 32 samples
+//   gradient, own  always pays (own mode has no group cull: every run scans every entry)
+//   gradient, ext  pays from ~100 samples (at sharpness 1 the gradient's radius is 90 px, so a
+//                  run of points keeps many candidates): 98 samples 1.55 s culled vs 1.85 s brute,
+//                  64 samples 15.3 s vs 12.9 s, 32 samples 11.7 s vs 8.6 s
+// BFX_ROTO_NO_SEG_CULL=1 turns it off (the ml_sdk CUDA kernels' switch, same meaning);
+// BFX_ROTO_DML_SEG_CULL_MIN_S=<n> sets one threshold for all three, for measuring.
+enum class SegCullUse { Union, GradOwn, GradExt };
+
+inline bool segCull(SegCullUse use, uint32_t Smax)
+{
+    // -1: no override
+    static const int forced = [] {
+        char b[16] = {};
+        DWORD n = GetEnvironmentVariableA("BFX_ROTO_NO_SEG_CULL", b, sizeof(b));
+        if (n > 0 && n < sizeof(b) && b[0] == '1') { return 0; }
+        n = GetEnvironmentVariableA("BFX_ROTO_DML_SEG_CULL_MIN_S", b, sizeof(b));
+        if (n > 0 && n < sizeof(b)) { return std::max(1, atoi(b)); }
+        return -1;
+    }();
+    // the segment index lives in 16 bits of a candidate list entry (ROTO_CULL_MAX_S)
+    if (forced == 0 || Smax > 65535u) { return false; }
+    const uint32_t minS = forced > 0 ? static_cast<uint32_t>(forced)
+                                     : (use == SegCullUse::GradExt ? 96u : 1u);
+    return Smax >= minS;
+}
+
+struct AllShapes { uint32_t Q, P, E, Smax; };
+
+// the checks both ops share: curves (E,Smax,2), points (Q,P,2), ent (E,2), ent_box (E,4),
+// grp_box (Q, ceil(P/256), 4) - checkShapes in roto_all_objects_ort.hpp
+inline AllShapes checkAllShapes(
+    const std::vector<uint32_t>& cs,
+    const std::vector<uint32_t>& ps,
+    const std::vector<uint32_t>& es,
+    const std::vector<uint32_t>& bs,
+    const std::vector<uint32_t>& gs)
+{
+    ML_CHECK_VALID_ARGUMENT(cs.size() == 3 && cs[2] == 2, "roto all-objects op: expected rank-3 curves (E,Smax,2)");
+    ML_CHECK_VALID_ARGUMENT(ps.size() == 3 && ps[2] == 2, "roto all-objects op: expected rank-3 points (Q,P,2)");
+    ML_CHECK_VALID_ARGUMENT(es.size() == 2 && es[0] == cs[0] && es[1] == 2,
+                            "roto all-objects op: ent must be (E,2), one row per curve");
+    ML_CHECK_VALID_ARGUMENT(bs.size() == 2 && bs[0] == cs[0] && bs[1] == 4,
+                            "roto all-objects op: ent_box must be (E,4), one row per curve");
+    ML_CHECK_VALID_ARGUMENT(gs.size() == 3 && gs[0] == ps[0] &&
+                            gs[1] == (ps[1] + kGroupPoints - 1) / kGroupPoints && gs[2] == 4,
+                            "roto all-objects op: grp_box must be (Q, ceil(P/256), 4)");
+    return {ps[0], ps[1], cs[0], cs[1]};
+}
+
+// CopyBufferRegion between two tensors that are in the COMMON state, as every operator input and
+// output is on entry (d3d_util.h::copyBufferRegion assumes UNORDERED_ACCESS instead).
+inline void copyCommonBuffer(
+    ComPtr<ID3D12GraphicsCommandList> commandList,
+    ComPtr<ID3D12Resource> dst,
+    ComPtr<ID3D12Resource> src,
+    size_t bytes)
+{
+    resourceBarrier(commandList, src, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    resourceBarrier(commandList, dst, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+    commandList->CopyBufferRegion(dst.Get(), 0, src.Get(), 0, bytes);
+    resourceBarrier(commandList, src, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+    resourceBarrier(commandList, dst, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
 }
 
 } // namespace roto

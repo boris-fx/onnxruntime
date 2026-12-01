@@ -475,6 +475,56 @@ void RegisterDmlSchemas() {
       // call that names neither mode would otherwise silently fit the wrong thing.
       .Attr("ext", "1 to fit the union against the external matte, 0 to fit each object against "
                    "its own mask. Never both.", onnx::AttributeProto::INT);
+
+  // The same two passes for EVERY object of a batch in one node each - what the refine runs.
+  // An entry is one frame of one object: curves (E,Smax,2), ent (E,2) [range row, S],
+  // row_ent (Q+1+E) the entries by row, ent_box (E,4) each curve's bbox, grp_box (Q,G,4) each
+  // run of 256 query points' bbox. refine_graph.py::onnx_translation_table again.
+
+  MS_DML_OPERATOR_SCHEMA(roto_UnionForwardAll)
+      .SetDomain("bfx")
+      .SinceVersion(1)
+      .Input(0, "log1m_in", "", "T")
+      .Input(1, "curves", "", "T")
+      .Input(2, "pts_all", "", "T")
+      .Input(3, "ent", "", "J")
+      .Input(4, "row_ent", "", "J")
+      .Input(5, "ent_box", "", "T")
+      .Input(6, "sharpness", "", "T")
+      .Input(7, "grp_box", "", "T")
+      .Output(0, "log1m_out", "", "T")
+      .TypeConstraint("T", {"tensor(float)"},
+                      "accumulator (Q,P), curves (E,Smax,2), points (Q,P,2), ent_box (E,4), "
+                      "rank-0 sharpness, grp_box (Q,G,4)")
+      .TypeConstraint("J", {"tensor(int32)"}, "ent (E,2), row_ent (Q+1+E)");
+
+  MS_DML_OPERATOR_SCHEMA(roto_OccGradAll)
+      .SetDomain("bfx")
+      .SinceVersion(1)
+      .Input(0,  "curves", "", "T")
+      .Input(1,  "pts_all", "", "T")
+      .Input(2,  "own", "", "U")
+      .Input(3,  "present", "", "U")
+      .Input(4,  "tgt_all", "", "U")
+      .Input(5,  "wgt_all", "", "H")
+      .Input(6,  "log1m_all", "", "T")
+      .Input(7,  "dldu_all", "", "T")
+      .Input(8,  "ent", "", "J")
+      .Input(9,  "ent_box", "", "T")
+      .Input(10, "sharpness", "", "T")
+      .Input(11, "neighbor_weight", "", "T")
+      .Input(12, "own_weight", "", "T")
+      .Input(13, "own_total", "", "T")
+      .Input(14, "grp_box", "", "T")
+      .Output(0, "d_curves", "", "T")
+      .Output(1, "own_loss", "", "T")
+      .TypeConstraint("T", {"tensor(float)"},
+                      "curves (E,Smax,2), the (Q,P) stacks, ent_box, the rank-0 weights, grp_box")
+      .TypeConstraint("J", {"tensor(int32)"}, "ent (E,2)")
+      .TypeConstraint("U", {"tensor(uint8)"}, "own (E,P), present (E), tgt_all (Q,P)")
+      .TypeConstraint("H", {"tensor(float16)"}, "wgt_all (Q,P) - only ever tested against zero")
+      .Attr("ext", "1 to fit the union against the external matte, 0 to fit each object against "
+                   "its own mask. Never both.", onnx::AttributeProto::INT);
 }
 }  // namespace dml
 }  // namespace onnxruntime

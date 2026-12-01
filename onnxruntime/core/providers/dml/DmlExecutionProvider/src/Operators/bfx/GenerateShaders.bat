@@ -12,6 +12,11 @@ REM    D3D12_FEATURE_DATA_D3D12_OPTIONS1::WaveOps. Compile with -DROTO_OG_WAVE=0
 REM  - NO -enable-16bit-types and no fp16 variant: the roto graphs are float32 throughout (the
 REM    ONNX schema pins every input's type), and the one float16 tensor is read as raw bits and
 REM    only ever tested against zero.
+REM  - roto_union_forward_all / roto_occ_grad_all are the all-objects ops the refine runs; the
+REM    per-object roto_union_forward / roto_occ_grad are what they are built from. roto_occ_grad_all
+REM    has the same wave intrinsics (-DROTO_OGA_WAVE=0 drops them) and shares roto_occ_grad_reduce.
+REM    It is built twice: with the culled nearest-segment scan (roto_culled_scan.h) and, as
+REM    roto_occ_grad_all_brute, without it - the C++ picks per call (roto_common.h segCull).
 REM  - IF THE NUMBERS DRIFT past the test-case tolerances, add -Gis (force IEEE strictness) before
 REM    touching the arithmetic: DXC lowers exp(x) to exp2(x * 1.44269504) and may contract divides
 REM    into reciprocal-multiplies, which is the most likely source of a mismatch against CUDA.
@@ -43,6 +48,9 @@ if "%1" == "DEBUG" (
     dxc.exe roto_union_forward.hlsl              -E roto_union_forward              -T cs_6_2                                          -Zi -Od -Qembed_debug -Fh GeneratedShaders/roto_union_forward.h
     dxc.exe roto_occ_grad.hlsl                   -E roto_occ_grad                   -T cs_6_2                                          -Zi -Od -Qembed_debug -Fh GeneratedShaders/roto_occ_grad.h
     dxc.exe roto_occ_grad_reduce.hlsl            -E roto_occ_grad_reduce            -T cs_6_2                                          -Zi -Od -Qembed_debug -Fh GeneratedShaders/roto_occ_grad_reduce.h
+    dxc.exe roto_union_forward_all.hlsl            -E roto_union_forward_all            -T cs_6_2                                          -Zi -Od -Qembed_debug -Fh GeneratedShaders/roto_union_forward_all.h
+    dxc.exe roto_occ_grad_all.hlsl               -E roto_occ_grad_all               -T cs_6_2                                          -Zi -Od -Qembed_debug -Fh GeneratedShaders/roto_occ_grad_all.h
+    dxc.exe roto_occ_grad_all.hlsl               -E roto_occ_grad_all               -T cs_6_2 -DROTO_OGA_SEG_CULL=0 -Vn g_roto_occ_grad_all_brute -Zi -Od -Qembed_debug -Fh GeneratedShaders/roto_occ_grad_all_brute.h
 
     dxc.exe mha_flash.hlsl                       -E mha_flash                       -T cs_6_2 -DHEAD_DIM=64 -DFP16=0                   -Zi -Od -Qembed_debug -Fh GeneratedShaders/mha_flash_d64_fp32.h
     dxc.exe mha_flash.hlsl                       -E mha_flash                       -T cs_6_2 -DHEAD_DIM=64 -DFP16=1                   -Zi -Od -Qembed_debug -Fh GeneratedShaders/mha_flash_d64_fp16.h
@@ -78,6 +86,9 @@ if "%1" == "DEBUG" (
     dxc.exe roto_union_forward.hlsl              -E roto_union_forward              -T cs_6_2                                           -O3 -Qstrip_reflect -Qstrip_debug -Qstrip_rootsignature -Fh GeneratedShaders/roto_union_forward.h
     dxc.exe roto_occ_grad.hlsl                   -E roto_occ_grad                   -T cs_6_2                                           -O3 -Qstrip_reflect -Qstrip_debug -Qstrip_rootsignature -Fh GeneratedShaders/roto_occ_grad.h
     dxc.exe roto_occ_grad_reduce.hlsl            -E roto_occ_grad_reduce            -T cs_6_2                                           -O3 -Qstrip_reflect -Qstrip_debug -Qstrip_rootsignature -Fh GeneratedShaders/roto_occ_grad_reduce.h
+    dxc.exe roto_union_forward_all.hlsl            -E roto_union_forward_all            -T cs_6_2                                           -O3 -Qstrip_reflect -Qstrip_debug -Qstrip_rootsignature -Fh GeneratedShaders/roto_union_forward_all.h
+    dxc.exe roto_occ_grad_all.hlsl               -E roto_occ_grad_all               -T cs_6_2                                           -O3 -Qstrip_reflect -Qstrip_debug -Qstrip_rootsignature -Fh GeneratedShaders/roto_occ_grad_all.h
+    dxc.exe roto_occ_grad_all.hlsl               -E roto_occ_grad_all               -T cs_6_2 -DROTO_OGA_SEG_CULL=0 -Vn g_roto_occ_grad_all_brute -O3 -Qstrip_reflect -Qstrip_debug -Qstrip_rootsignature -Fh GeneratedShaders/roto_occ_grad_all_brute.h
 
     dxc.exe mha_flash.hlsl                       -E mha_flash                       -T cs_6_2 -DHEAD_DIM=64 -DFP16=0                    -O3 -Qstrip_reflect -Qstrip_debug -Qstrip_rootsignature -Fh GeneratedShaders/mha_flash_d64_fp32.h
     dxc.exe mha_flash.hlsl                       -E mha_flash                       -T cs_6_2 -DHEAD_DIM=64 -DFP16=1                    -O3 -Qstrip_reflect -Qstrip_debug -Qstrip_rootsignature -Fh GeneratedShaders/mha_flash_d64_fp16.h
